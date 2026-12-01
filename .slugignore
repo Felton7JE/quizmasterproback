@@ -1,0 +1,7 @@
+*.md
+*.py
+*.postman_collection.json
+database_migration.sql
+Dockerfile
+.vscode/
+.github/
