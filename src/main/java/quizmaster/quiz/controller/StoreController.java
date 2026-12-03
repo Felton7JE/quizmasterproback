@@ -23,6 +23,9 @@ public class StoreController {
     @Autowired
     private UserRepository userRepository;
 
+    @Autowired
+    private quizmaster.quiz.service.UserService userService;
+
     @GetMapping("/items/available/{userId}")
     public ResponseEntity<List<StoreItemDTO>> getStoreFront(@PathVariable Long userId) {
         User user = userRepository.findById(userId)
@@ -102,5 +105,27 @@ public class StoreController {
         }
         storeService.consumeItem(user, type);
         return ResponseEntity.ok("Item consumido com sucesso");
+    }
+
+    @PostMapping("/convert-crystals")
+    public ResponseEntity<?> convertCrystalsToCoins(@RequestBody java.util.Map<String, Object> body) {
+        try {
+            Object userIdObj = body.get("userId");
+            Object crystalsObj = body.get("crystals");
+            if (userIdObj == null || crystalsObj == null) {
+                return ResponseEntity.badRequest().body(java.util.Map.of(
+                        "success", false,
+                        "message", "userId e crystals são obrigatórios."
+                ));
+            }
+            Long userId = Long.valueOf(userIdObj.toString());
+            int crystals = Integer.parseInt(crystalsObj.toString());
+            return ResponseEntity.ok(userService.convertCrystalsToCoins(userId, crystals));
+        } catch (Exception e) {
+            return ResponseEntity.badRequest().body(java.util.Map.of(
+                    "success", false,
+                    "message", e.getMessage() != null ? e.getMessage() : "Erro ao converter cristais."
+            ));
+        }
     }
 }

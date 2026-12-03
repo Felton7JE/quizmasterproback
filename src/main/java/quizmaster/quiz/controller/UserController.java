@@ -65,14 +65,8 @@ public class UserController {
     
     @PutMapping("/{userId}/crystals")
     public ResponseEntity<?> updateCrystals(@PathVariable Long userId, @RequestBody java.util.Map<String, Integer> body) {
-        try {
-            Integer crystals = body.get("crystals");
-            if (crystals == null) return ResponseEntity.badRequest().body("O campo 'crystals' é obrigatório.");
-            UserResponse response = userService.updateCrystals(userId, crystals);
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(java.util.Map.of("error", e.getMessage() != null ? e.getMessage() : "Erro"));
-        }
+        return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                .body(java.util.Map.of("message", "Atualização direta de cristais desativada. Use /api/purchases/google/verify."));
     }
     
     @GetMapping("/search")
@@ -89,6 +83,30 @@ public class UserController {
             return ResponseEntity.ok(result);
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(java.util.Map.of("error", e.getMessage() != null ? e.getMessage() : "Erro ao aplicar convite."));
+        }
+    }
+
+    @PostMapping("/{userId}/energy/ad-reward")
+    public ResponseEntity<?> grantEnergyFromAd(@PathVariable Long userId) {
+        try {
+            return ResponseEntity.ok(userService.grantEnergyFromAd(userId));
+        } catch (Exception e) {
+            return ResponseEntity.badRequest().body(java.util.Map.of(
+                    "success", false,
+                    "message", e.getMessage() != null ? e.getMessage() : "Erro ao recarregar energia."
+            ));
+        }
+    }
+
+    @PostMapping("/{userId}/study/ad-reward")
+    public ResponseEntity<?> recordStudyAiAd(@PathVariable Long userId) {
+        try {
+            return ResponseEntity.ok(userService.recordAiQuizAdWatch(userId));
+        } catch (Exception e) {
+            return ResponseEntity.badRequest().body(java.util.Map.of(
+                    "success", false,
+                    "message", e.getMessage() != null ? e.getMessage() : "Erro ao registrar anúncio de estudo."
+            ));
         }
     }
 }

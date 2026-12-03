@@ -46,6 +46,14 @@ public class User {
     private java.time.LocalDate lastAiQuizDate;
     private LocalDateTime lastAiQuizTimestamp;
 
+    // AdMob Rewarded Ads Quotas (Energy & Study AI)
+    private Integer dailyEnergyAdPoints = 0; // máx. 30 energia/dia via anúncios (+10 por anúncio)
+    private java.time.LocalDate lastEnergyAdDate;
+    private Integer dailyAiAdQuizzesUsed = 0; // máx. 2 quizzes IA/dia via anúncios
+    private java.time.LocalDate lastAiAdQuizDate;
+    private Integer aiAdProgress = 0; // 0..2 anúncios assistidos para o próximo ticket IA
+    private Integer freeAiQuizTickets = 0; // tickets IA ganhos via anúncios premiados
+
     // Referral System (5 amigos = 15 cristais)
     @Column(unique = true)
     private String referralCode;

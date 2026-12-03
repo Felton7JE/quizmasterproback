@@ -350,6 +350,22 @@ public class UserService {
             response.setDailyAiQuizCount(user.getDailyAiQuizCount() != null ? user.getDailyAiQuizCount() : 0);
         }
         response.setLastAiQuizTimestamp(user.getLastAiQuizTimestamp());
+
+        // Cota diária de anúncios premiados (Energia + Modo Estudo IA)
+        int energyAdToday = (user.getLastEnergyAdDate() != null && user.getLastEnergyAdDate().isEqual(today))
+                ? (user.getDailyEnergyAdPoints() != null ? user.getDailyEnergyAdPoints() : 0)
+                : 0;
+        response.setDailyEnergyAdPoints(energyAdToday);
+        response.setDailyEnergyAdLimit(30);
+
+        int aiAdUsedToday = (user.getLastAiAdQuizDate() != null && user.getLastAiAdQuizDate().isEqual(today))
+                ? (user.getDailyAiAdQuizzesUsed() != null ? user.getDailyAiAdQuizzesUsed() : 0)
+                : 0;
+        response.setDailyAiAdQuizzesUsed(aiAdUsedToday);
+        response.setDailyAiAdQuizzesLimit(2);
+        response.setAiAdProgress(user.getAiAdProgress() != null ? user.getAiAdProgress() : 0);
+        response.setAiAdRequired(2);
+        response.setFreeAiQuizTickets(user.getFreeAiQuizTickets() != null ? user.getFreeAiQuizTickets() : 0);
         
         // Garante que todo usuário possua um referralCode mesmo que criado anteriormente
         if (user.getReferralCode() == null || user.getReferralCode().isEmpty()) {
@@ -409,6 +425,126 @@ public class UserService {
         result.put("message", "Código aplicado com sucesso! Recebeste 5 Cristais Mágicos 🔮 de boas-vindas!");
         result.put("referralCount", currentRefs);
         result.put("bonusGranted", bonusGranted);
+        return result;
+    }
+
+    private static final Map<Integer, Integer> CRYSTAL_TO_COIN_PACKS = Map.of(
+            5, 75,
+            15, 250,
+            50, 900,
+            100, 2000
+    );
+
+    public Map<String, Object> convertCrystalsToCoins(Long userId, int crystalsAmount) {
+        Integer coinsToAdd = CRYSTAL_TO_COIN_PACKS.get(crystalsAmount);
+        if (coinsToAdd == null) {
+            throw new IllegalArgumentException("Pacote de conversão inválido. Opções válidas: 5, 15, 50 ou 100 cristais.");
+        }
+
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new RuntimeException("Usuário não encontrado."));
+
+        int currentCrystals = user.getCrystals() != null ? user.getCrystals() : 0;
+        if (currentCrystals < crystalsAmount) {
+            throw new RuntimeException("Cristais insuficientes. Precisas de " + crystalsAmount + " cristais.");
+        }
+
+        int currentCoins = user.getCoins() != null ? user.getCoins() : 0;
+        user.setCrystals(currentCrystals - crystalsAmount);
+        user.setCoins(currentCoins + coinsToAdd);
+        userRepository.save(user);
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("success", true);
+        result.put("crystalsSpent", crystalsAmount);
+        result.put("coinsAdded", coinsToAdd);
+        result.put("message", "🔄 Convertido! -" + crystalsAmount + " 🔮 → +" + coinsToAdd + " Moedas 🪙");
+        result.put("user", convertToUserResponse(user));
+        return result;
+    }
+
+    public Map<String, Object> grantEnergyFromAd(Long userId) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new RuntimeException("Usuário não encontrado."));
+
+        int currentEnergy = user.getEnergy() != null ? user.getEnergy() : 0;
+        if (currentEnergy >= 100) {
+            throw new RuntimeException("A tua energia já está cheia (100/100 ⚡).");
+        }
+
+        java.time.LocalDate today = java.time.LocalDate.now();
+        int usedToday = (user.getLastEnergyAdDate() != null && user.getLastEnergyAdDate().isEqual(today))
+                ? (user.getDailyEnergyAdPoints() != null ? user.getDailyEnergyAdPoints() : 0)
+                : 0;
+
+        if (usedToday >= 30) {
+            throw new RuntimeException("Limite diário de 30 ⚡ por anúncios atingido hoje. Volte amanhã!");
+        }
+
+        int energyReward = Math.min(10, 30 - usedToday);
+        int newEnergy = Math.min(100, currentEnergy + energyReward);
+        int actualAdded = newEnergy - currentEnergy;
+
+        user.setEnergy(newEnergy);
+        user.setDailyEnergyAdPoints(usedToday + energyReward);
+        user.setLastEnergyAdDate(today);
+        userRepository.save(user);
+
+        int remaining = Math.max(0, 30 - (usedToday + energyReward));
+        Map<String, Object> result = new HashMap<>();
+        result.put("success", true);
+        result.put("energyAdded", actualAdded);
+        result.put("energy", newEnergy);
+        result.put("dailyEnergyAdPoints", usedToday + energyReward);
+        result.put("remainingDailyEnergyAdPoints", remaining);
+        result.put("message", "⚡ +" + actualAdded + " de Energia adicionada! (Hoje: " + (usedToday + energyReward) + "/30 ⚡)");
+        result.put("user", convertToUserResponse(user));
+        return result;
+    }
+
+    public Map<String, Object> recordAiQuizAdWatch(Long userId) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new RuntimeException("Usuário não encontrado."));
+
+        java.time.LocalDate today = java.time.LocalDate.now();
+        int usedToday = (user.getLastAiAdQuizDate() != null && user.getLastAiAdQuizDate().isEqual(today))
+                ? (user.getDailyAiAdQuizzesUsed() != null ? user.getDailyAiAdQuizzesUsed() : 0)
+                : 0;
+        if (user.getLastAiAdQuizDate() == null || !user.getLastAiAdQuizDate().isEqual(today)) {
+            user.setDailyAiAdQuizzesUsed(0);
+            user.setLastAiAdQuizDate(today);
+        }
+
+        int currentTickets = user.getFreeAiQuizTickets() != null ? user.getFreeAiQuizTickets() : 0;
+        if (usedToday + currentTickets >= 2) {
+            throw new RuntimeException("Limite diário de 2 quizzes de IA por anúncio atingido hoje!");
+        }
+
+        int progress = (user.getAiAdProgress() != null ? user.getAiAdProgress() : 0) + 1;
+        boolean ticketEarned = false;
+
+        if (progress >= 2) {
+            progress = 0;
+            currentTickets += 1;
+            ticketEarned = true;
+        }
+
+        user.setAiAdProgress(progress);
+        user.setFreeAiQuizTickets(currentTickets);
+        userRepository.save(user);
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("success", true);
+        result.put("aiAdProgress", progress);
+        result.put("aiAdRequired", 2);
+        result.put("ticketEarned", ticketEarned);
+        result.put("freeAiQuizTickets", currentTickets);
+        result.put("dailyAiAdQuizzesUsed", usedToday);
+        result.put("dailyAiAdQuizzesLimit", 2);
+        result.put("message", ticketEarned
+                ? "🎉 2/2 anúncios concluídos! Ganhaste 1 Quiz IA grátis!"
+                : "✅ Anúncio 1/2 registrado! Assista mais 1 anúncio para gerar seu Quiz IA grátis.");
+        result.put("user", convertToUserResponse(user));
         return result;
     }
 }

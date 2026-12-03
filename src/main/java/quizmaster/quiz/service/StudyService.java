@@ -151,6 +151,7 @@ public class StudyService {
         // ─────────────────────────────────────────────────────────────────────
         quizmaster.quiz.models.User user = null;
         boolean isVip = false;
+        boolean usedAdTicket = false;
 
         if (request.getUserId() != null) {
             user = userRepository.findById(request.getUserId()).orElse(null);
@@ -188,13 +189,25 @@ public class StudyService {
                     }
                 }
 
-                // Validação e Dedução de Cristais (apenas para Free)
+                // Validação e Dedução de Ticket de Anúncio ou Cristais (apenas para Free)
                 if (!isVip) {
-                    int currentCrystals = user.getCrystals() != null ? user.getCrystals() : 0;
-                    if (currentCrystals < 5) {
-                        throw new IllegalStateException("Precisas de pelo menos 5 Cristais 🔮 para gerar este quiz com IA.");
+                    int tickets = user.getFreeAiQuizTickets() != null ? user.getFreeAiQuizTickets() : 0;
+                    int aiAdUsedToday = (user.getLastAiAdQuizDate() != null && user.getLastAiAdQuizDate().isEqual(today))
+                            ? (user.getDailyAiAdQuizzesUsed() != null ? user.getDailyAiAdQuizzesUsed() : 0)
+                            : 0;
+
+                    if (tickets > 0 && aiAdUsedToday < 2) {
+                        user.setFreeAiQuizTickets(tickets - 1);
+                        user.setDailyAiAdQuizzesUsed(aiAdUsedToday + 1);
+                        user.setLastAiAdQuizDate(today);
+                        usedAdTicket = true;
+                    } else {
+                        int currentCrystals = user.getCrystals() != null ? user.getCrystals() : 0;
+                        if (currentCrystals < 5) {
+                            throw new IllegalStateException("Precisas de pelo menos 5 Cristais 🔮 (ou 2 anúncios premiados) para gerar este quiz com IA.");
+                        }
+                        user.setCrystals(currentCrystals - 5);
                     }
-                    user.setCrystals(currentCrystals - 5);
                 }
             }
         }
@@ -220,7 +233,7 @@ public class StudyService {
                     .sourceFileName(request.getSourceFileName())
                     .createdAt(LocalDateTime.now())
                     .questionCount(cachedResponse.getQuestionCount())
-                    .crystalsCost(isVip ? 0 : 5)
+                    .crystalsCost((isVip || usedAdTicket) ? 0 : 5)
                     .questions(cachedResponse.getQuestions())
                     .flashcards(cachedResponse.getFlashcards())
                     .summaryBullets(cachedResponse.getSummaryBullets())
@@ -263,7 +276,7 @@ public class StudyService {
             finalResponse = generateLocalSemanticQuiz(title, topic, content, targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
         }
 
-        if (isVip) {
+        if (isVip || usedAdTicket) {
             finalResponse.setCrystalsCost(0);
         }
 

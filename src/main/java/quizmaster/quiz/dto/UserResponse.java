@@ -31,6 +31,13 @@ public class UserResponse {
     private Boolean isVip;
     private Integer dailyAiQuizCount;
     private LocalDateTime lastAiQuizTimestamp;
+    private Integer dailyEnergyAdPoints;
+    private Integer dailyEnergyAdLimit;
+    private Integer dailyAiAdQuizzesUsed;
+    private Integer dailyAiAdQuizzesLimit;
+    private Integer aiAdProgress;
+    private Integer aiAdRequired;
+    private Integer freeAiQuizTickets;
     private String referralCode;
     private Integer referralCount;
     

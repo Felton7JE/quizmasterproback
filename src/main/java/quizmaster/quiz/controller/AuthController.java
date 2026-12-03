@@ -36,7 +36,9 @@ public class AuthController {
             userResponse.setToken(jwtUtil.gerarTokenPorUsername(user.getUsername()));
             return ResponseEntity.ok(userResponse);
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Falha ao autenticar com o Google.");
+            e.printStackTrace();
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(java.util.Map.of("message", "Falha ao autenticar com o Google."));
         }
     }
     

@@ -239,4 +239,28 @@ public class SeasonService {
 
         return getSeasonData(userId);
     }
+
+    @Transactional
+    public SeasonResponse grantVipPassFromPurchase(Long userId) {
+        Season activeSeason = getActiveSeason();
+        if (activeSeason == null) {
+            throw new RuntimeException("Nenhuma temporada ativa.");
+        }
+
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new RuntimeException("Usuário não encontrado."));
+
+        UserSeasonProgress progress = progressRepository.findFirstByUserIdAndSeasonIdOrderByIdDesc(userId, activeSeason.getId())
+                .orElseGet(() -> {
+                    UserSeasonProgress newProgress = new UserSeasonProgress();
+                    newProgress.setUser(user);
+                    newProgress.setSeason(activeSeason);
+                    return progressRepository.save(newProgress);
+                });
+
+        progress.setPremiumPass(true);
+        progressRepository.save(progress);
+
+        return getSeasonData(userId);
+    }
 }
