@@ -52,10 +52,11 @@ public class confiSeg {
         http.csrf(csrf -> csrf.disable())
                 .exceptionHandling(exception -> exception.authenticationEntryPoint(acessoNaoAuth))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .authorizeHttpRequests(auth -> auth.requestMatchers("/api/auth/**").permitAll())
-                .authorizeHttpRequests(auth -> auth.requestMatchers("/cadastro/**").permitAll())
-                .authorizeHttpRequests(auth -> auth.requestMatchers("/error").permitAll())
-                .authorizeHttpRequests(auth -> auth.anyRequest().authenticated());
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/api/auth/**", "/cadastro/**", "/error").permitAll()
+                        .requestMatchers("/images/**", "/assets/**", "/api/images/**", "/api/health/**", "/ws/**").permitAll()
+                        .anyRequest().authenticated()
+                );
             
         http.addFilterBefore(authFilterToken(), UsernamePasswordAuthenticationFilter.class);
         return http.build();
