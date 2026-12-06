@@ -251,8 +251,8 @@ public class GameService {
         questionData.put("category", q.getCategory() != null ? q.getCategory().getName() : null);
         questionData.put("difficulty", q.getDifficulty() != null ? q.getDifficulty().name() : null);
         questionData.put("points", q.getPoints());
-        // Revela a resposta correta APENAS para o frontend mostrar depois do timer
-        questionData.put("correctAnswer", QuestionShuffler.shuffledCorrectIndex(q, perm));
+        // Abordagem Híbrida (Anti-cheat Multiplayer): não enviar correctAnswer antes da jogada;
+        // o gabarito embaralhado é devolvido apenas na resposta oficial de submitAnswer
         event.setQuestionData(questionData);
 
         messagingTemplate.convertAndSend("/topic/room/" + roomCode, event);
@@ -464,7 +464,8 @@ public class GameService {
         response.setId(question.getId());
         response.setQuestionText(question.getQuestionText());
         response.setOptions(QuestionShuffler.shuffledOptions(question, perm));
-        response.setCorrectAnswer(QuestionShuffler.shuffledCorrectIndex(question, perm));
+        // Abordagem Híbrida (Anti-cheat Multiplayer): ocultar gabarito até o submitAnswer
+        response.setCorrectAnswer(null);
         
         if (question.getCategory() != null) {
             Category cat = new Category();

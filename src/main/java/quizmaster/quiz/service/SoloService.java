@@ -530,8 +530,9 @@ public class SoloService {
         int[] perm = QuestionShuffler.permutation(q, QuestionShuffler.randomSeed());
         resp.setOptions(QuestionShuffler.shuffledOptions(q, perm));
         
-        // Fase 2: Esconder a resposta correta no tráfego de rede para modos Solo/Livre/Survival/TimeAttack
-        resp.setCorrectAnswer(null);
+        // Abordagem Híbrida: nos modos Solo/Livre/Survival/TimeAttack envia o índice embaralhado
+        // junto com a pergunta para resposta instantânea (0ms) e menor carga no servidor
+        resp.setCorrectAnswer(QuestionShuffler.shuffledCorrectIndex(q, perm));
 
         if (q.getCategory() != null) {
             quizmaster.quiz.models.Category cat = new quizmaster.quiz.models.Category();
