@@ -27,7 +27,9 @@ public class TitleService {
     @Autowired
     private UserRepository userRepository;
 
+    @Transactional
     public List<TitleDTO> getAllTitles(User user) {
+        evaluateTitles(user);
         List<Title> allTitles = titleRepository.findAll();
         return allTitles.stream().map(t -> {
             TitleDTO dto = new TitleDTO();

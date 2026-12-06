@@ -418,6 +418,13 @@ public class SoloService {
             }
         }
 
+        // Atualizar estatísticas globais do jogador para Títulos e Perfil
+        user.setGamesPlayed((user.getGamesPlayed() != null ? user.getGamesPlayed() : 0) + 1);
+        if (victory) {
+            user.setGamesWon((user.getGamesWon() != null ? user.getGamesWon() : 0) + 1);
+        }
+        userRepository.save(user);
+
         // Progresso de Missões, Títulos e Ofensiva
         try {
             gamificationService.updateStreakOnPlay(user);
@@ -597,6 +604,10 @@ public class SoloService {
 
         user.setXp((user.getXp() != null ? user.getXp() : 0) + xpGained);
         user.setCoins((user.getCoins() != null ? user.getCoins() : 0) + coinsEarned);
+        user.setGamesPlayed((user.getGamesPlayed() != null ? user.getGamesPlayed() : 0) + 1);
+        if (request.getScore() >= 100) {
+            user.setGamesWon((user.getGamesWon() != null ? user.getGamesWon() : 0) + 1);
+        }
         user.updateLevelBasedOnXp();
         userRepository.save(user);
 
