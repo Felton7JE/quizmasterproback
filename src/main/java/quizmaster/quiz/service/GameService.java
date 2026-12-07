@@ -1,5 +1,7 @@
 package quizmaster.quiz.service;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import quizmaster.quiz.dto.AnswerResponse;
 import quizmaster.quiz.dto.GameEventMessage;
@@ -511,31 +513,49 @@ public class GameService {
     private TeamResultResponse calculateTeamResults(List<GameResult> results) {
         TeamResultResponse teamResults = new TeamResultResponse();
 
-        int teamAPoints = results.stream()
-                .filter(r -> r.getTeam() == Team.A)
-                .mapToInt(GameResult::getTotalPoints)
-                .sum();
+        Map<String, Integer> teamPointsMap = new LinkedHashMap<>();
+        Map<String, Integer> teamCorrectMap = new LinkedHashMap<>();
 
-        int teamBPoints = results.stream()
-                .filter(r -> r.getTeam() == Team.B)
-                .mapToInt(GameResult::getTotalPoints)
-                .sum();
+        for (Team team : Team.values()) {
+            List<GameResult> teamList = results.stream()
+                    .filter(r -> r.getTeam() == team)
+                    .collect(Collectors.toList());
+            if (!teamList.isEmpty()) {
+                int pts = teamList.stream().mapToInt(GameResult::getTotalPoints).sum();
+                int cor = teamList.stream().mapToInt(GameResult::getCorrectAnswers).sum();
+                teamPointsMap.put(team.name(), pts);
+                teamCorrectMap.put(team.name(), cor);
+            }
+        }
 
-        int teamACorrect = results.stream()
-                .filter(r -> r.getTeam() == Team.A)
-                .mapToInt(GameResult::getCorrectAnswers)
-                .sum();
+        int teamAPoints = teamPointsMap.getOrDefault("A", 0);
+        int teamBPoints = teamPointsMap.getOrDefault("B", 0);
+        int teamACorrect = teamCorrectMap.getOrDefault("A", 0);
+        int teamBCorrect = teamCorrectMap.getOrDefault("B", 0);
 
-        int teamBCorrect = results.stream()
-                .filter(r -> r.getTeam() == Team.B)
-                .mapToInt(GameResult::getCorrectAnswers)
-                .sum();
+        String winnerTeam = "DRAW";
+        int maxPoints = Integer.MIN_VALUE;
+        boolean tied = false;
+        for (Map.Entry<String, Integer> entry : teamPointsMap.entrySet()) {
+            if (entry.getValue() > maxPoints) {
+                maxPoints = entry.getValue();
+                winnerTeam = entry.getKey();
+                tied = false;
+            } else if (entry.getValue() == maxPoints) {
+                tied = true;
+            }
+        }
+        if (tied) {
+            winnerTeam = "DRAW";
+        }
 
         teamResults.setTeamAPoints(teamAPoints);
         teamResults.setTeamBPoints(teamBPoints);
         teamResults.setTeamACorrectAnswers(teamACorrect);
         teamResults.setTeamBCorrectAnswers(teamBCorrect);
-        teamResults.setWinnerTeam(teamAPoints > teamBPoints ? "A" : "B");
+        teamResults.setTeamPoints(teamPointsMap);
+        teamResults.setTeamCorrectAnswers(teamCorrectMap);
+        teamResults.setWinnerTeam(winnerTeam);
 
         return teamResults;
     }

@@ -89,6 +89,8 @@ public class RoomService {
         room.setGameMode(request.getGameMode());
         room.setDifficulty(request.getDifficulty());
         room.setMaxPlayers(request.getMaxPlayers());
+        int teamCount = (request.getTeamCount() != null) ? Math.max(2, Math.min(6, request.getTeamCount())) : 2;
+        room.setTeamCount(teamCount);
         room.setQuestionTime(request.getQuestionTime());
         room.setQuestionCount(request.getQuestionCount());
         room.setEntryFee((request.getEntryFee() != null) ? request.getEntryFee() : 0);
@@ -466,6 +468,7 @@ public class RoomService {
         response.setGameMode(room.getGameMode());
         response.setDifficulty(room.getDifficulty());
         response.setMaxPlayers(room.getMaxPlayers());
+        response.setTeamCount(room.getTeamCount() != null ? room.getTeamCount() : 2);
         response.setQuestionTime(room.getQuestionTime());
         response.setQuestionCount(room.getQuestionCount());
         
@@ -621,26 +624,22 @@ public class RoomService {
         List<Category> availableCategories = new ArrayList<>(room.getCategories());
         
         if (room.getGameMode() != null && room.getGameMode() == GameMode.TEAM) {
-            // Obter jogadores divididos por equipe
-            List<RoomPlayer> teamAPlayers = room.getPlayers().stream()
-                    .filter(p -> p.getTeam() == Team.A)
-                    .collect(Collectors.toList());
-            
-            List<RoomPlayer> teamBPlayers = room.getPlayers().stream()
-                    .filter(p -> p.getTeam() == Team.B)
-                    .collect(Collectors.toList());
-            
-            // Distribuir para equipe A
-            distributeCategoriesToTeam(teamAPlayers, availableCategories, random);
-            // Distribuir para equipe B
-            distributeCategoriesToTeam(teamBPlayers, availableCategories, random);
+            // Distribuir disciplinas de forma independente para cada equipa ativa (A..F)
+            for (Team team : Team.values()) {
+                List<RoomPlayer> teamPlayers = room.getPlayers().stream()
+                        .filter(p -> p.getTeam() == team)
+                        .collect(Collectors.toList());
+                if (!teamPlayers.isEmpty()) {
+                    distributeCategoriesToTeam(teamPlayers, new ArrayList<>(availableCategories), random);
+                }
+            }
             
             // Para acautelar jogadores que por ventura ainda não tenham equipa (apesar de ser modo Team)
             List<RoomPlayer> noTeamPlayers = room.getPlayers().stream()
                     .filter(p -> p.getTeam() == null)
                     .collect(Collectors.toList());
             if (!noTeamPlayers.isEmpty()) {
-                distributeCategoriesToTeam(noTeamPlayers, availableCategories, random);
+                distributeCategoriesToTeam(noTeamPlayers, new ArrayList<>(availableCategories), random);
             }
         } else {
             // Em modos sem equipa (DUEL, FFA, etc), distribuir para todos os jogadores
@@ -765,13 +764,20 @@ public class RoomService {
             roomPlayer.setJoinedAt(LocalDateTime.now());
             
             if (room.getGameMode() == GameMode.TEAM) {
-                long teamA = room.getPlayers().stream().filter(p -> p.getTeam() == Team.A).count();
-                long teamB = room.getPlayers().stream().filter(p -> p.getTeam() == Team.B).count();
-                if (teamA <= teamB) {
-                    roomPlayer.setTeam(Team.A);
-                } else {
-                    roomPlayer.setTeam(Team.B);
+                int activeTeams = (room.getTeamCount() != null && room.getTeamCount() >= 2)
+                        ? Math.min(room.getTeamCount(), Team.values().length)
+                        : 2;
+                Team chosenTeam = Team.A;
+                long minCount = Long.MAX_VALUE;
+                for (int tIdx = 0; tIdx < activeTeams; tIdx++) {
+                    Team candidate = Team.values()[tIdx];
+                    long c = room.getPlayers().stream().filter(p -> p.getTeam() == candidate).count();
+                    if (c < minCount) {
+                        minCount = c;
+                        chosenTeam = candidate;
+                    }
                 }
+                roomPlayer.setTeam(chosenTeam);
             }
             
             roomPlayerRepository.save(roomPlayer);

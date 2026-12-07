@@ -1,5 +1,5 @@
 package quizmaster.quiz.enums;
 
 public enum Team {
-    A, B
+    A, B, C, D, E, F
 }

@@ -29,6 +29,7 @@ public class RoomResponse {
     private LocalDateTime startsAt;
 
     private Integer maxPlayers;
+    private Integer teamCount;
     private Integer questionTime;
     private Integer questionCount;
     private List<CategoryResponse> categories;

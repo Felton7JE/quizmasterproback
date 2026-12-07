@@ -23,6 +23,7 @@ public class CreateRoomRequest {
     private GameMode gameMode;
     private Difficulty difficulty;
     private Integer maxPlayers;
+    private Integer teamCount;
     private Integer questionTime;
     private Integer questionCount;
     private Integer entryFee;

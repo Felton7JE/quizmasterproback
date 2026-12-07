@@ -38,6 +38,7 @@ public class Room {
     private Difficulty difficulty;
     
     private Integer maxPlayers;
+    private Integer teamCount = 2;
     private Integer questionTime;
     private Integer questionCount;
     

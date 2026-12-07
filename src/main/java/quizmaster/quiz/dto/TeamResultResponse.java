@@ -1,6 +1,7 @@
 package quizmaster.quiz.dto;
 
 import lombok.Data;
+import java.util.Map;
 
 @Data
 public class TeamResultResponse {
@@ -9,4 +10,6 @@ public class TeamResultResponse {
     private String winnerTeam;
     private Integer teamACorrectAnswers;
     private Integer teamBCorrectAnswers;
+    private Map<String, Integer> teamPoints;
+    private Map<String, Integer> teamCorrectAnswers;
 }
