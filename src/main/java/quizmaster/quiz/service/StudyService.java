@@ -34,13 +34,25 @@ public class StudyService {
     private final quizmaster.quiz.repository.StudyPlanRepository studyPlanRepository;
     private final quizmaster.quiz.repository.StudyPlanDayRepository studyPlanDayRepository;
 
-    @Value("${ai.provider:gemini}")
+    @Value("${ai.provider:groq}")
     private String aiProvider;
+
+    @Value("${ai.groq.api-key:}")
+    private String groqApiKey;
+
+    @Value("${ai.groq.model:openai/gpt-oss-120b}")
+    private String groqModel;
+
+    @Value("${ai.openrouter.api-key:}")
+    private String openRouterApiKey;
+
+    @Value("${ai.openrouter.model:openrouter/free}")
+    private String openRouterModel;
 
     @Value("${ai.gemini.api-key:}")
     private String geminiApiKey;
 
-    @Value("${ai.gemini.model:gemini-flash-latest}")
+    @Value("${ai.gemini.model:gemini-2.5-flash}")
     private String geminiModel;
 
     @Value("${ai.openai.api-key:}")
@@ -247,29 +259,51 @@ public class StudyService {
         }
 
         // ─────────────────────────────────────────────────────────────────────
-        // 3. GERAÇÃO COM IA (GEMINI COM TOKEN BUCKET & RETRY) OU FALLBACK LOCAL
+        // 3. GERAÇÃO COM IA EM CASCATA (GROQ -> OPENROUTER -> GEMINI) OU FALLBACK LOCAL
         // ─────────────────────────────────────────────────────────────────────
         StudyQuizResponse finalResponse = null;
 
-        if (geminiApiKey != null && !geminiApiKey.trim().isEmpty() && !geminiApiKey.equalsIgnoreCase("SUA_CHAVE_AQUI")) {
+        // 3.1 Tentar Groq primeiro (ultra-rápido, 1000-2000 req/dia grátis)
+        if (isValidKey(groqApiKey)) {
+            try {
+                log.info("Gerando quiz via Groq ({})...", groqModel);
+                finalResponse = callOpenAiCompatibleForQuiz(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        groqApiKey, groqModel, title, topic, content,
+                        targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
+            } catch (Exception e) {
+                log.warn("Falha no Groq ({}): {}. Tentando OpenRouter...", groqModel, e.getMessage());
+            }
+        }
+
+        // 3.2 Fallback automático para OpenRouter
+        if ((finalResponse == null || finalResponse.getQuestions() == null || finalResponse.getQuestions().isEmpty())
+                && isValidKey(openRouterApiKey)) {
+            try {
+                log.info("Gerando quiz via OpenRouter ({})...", openRouterModel);
+                finalResponse = callOpenAiCompatibleForQuiz(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        openRouterApiKey, openRouterModel, title, topic, content,
+                        targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
+            } catch (Exception e) {
+                log.warn("Falha no OpenRouter ({}): {}. Tentando Gemini...", openRouterModel, e.getMessage());
+            }
+        }
+
+        // 3.3 Fallback automático para Gemini
+        if ((finalResponse == null || finalResponse.getQuestions() == null || finalResponse.getQuestions().isEmpty())
+                && isValidKey(geminiApiKey)) {
             try {
                 acquireGeminiToken();
+                log.info("Gerando quiz via Gemini ({})...", geminiModel);
                 finalResponse = callGeminiForQuiz(geminiModel, title, topic, content, targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
-                if (finalResponse != null && finalResponse.getQuestions() != null && !finalResponse.getQuestions().isEmpty()) {
-                    topicQuizCache.put(cacheKey, new CachedQuizEntry(finalResponse));
-                }
             } catch (Exception e) {
-                log.warn("Falha no modelo principal {}: {}. Tentando modelo fallback...", geminiModel, e.getMessage());
-                try {
-                    String fallbackModel = geminiModel.startsWith("gemini-3.8") ? "gemini-3.5-flash-lite" : "gemini-3.8-flash";
-                    finalResponse = callGeminiForQuiz(fallbackModel, title, topic, content, targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
-                    if (finalResponse != null && finalResponse.getQuestions() != null && !finalResponse.getQuestions().isEmpty()) {
-                        topicQuizCache.put(cacheKey, new CachedQuizEntry(finalResponse));
-                    }
-                } catch (Exception ex) {
-                    log.warn("Falha ou indisponibilidade na API Gemini após fallback ({}). Ativando Motor Semântico Local...", ex.getMessage());
-                }
+                log.warn("Falha no Gemini ({}): {}. Ativando Motor Semântico Local...", geminiModel, e.getMessage());
             }
+        }
+
+        if (finalResponse != null && finalResponse.getQuestions() != null && !finalResponse.getQuestions().isEmpty()) {
+            topicQuizCache.put(cacheKey, new CachedQuizEntry(finalResponse));
         }
 
         if (finalResponse == null || finalResponse.getQuestions() == null || finalResponse.getQuestions().isEmpty()) {
@@ -317,6 +351,51 @@ public class StudyService {
         if (quiz.getId() != null) {
             quizStorage.put(quiz.getId(), quiz);
         }
+    }
+
+    private boolean isValidKey(String key) {
+        return key != null && !key.trim().isEmpty() && !key.equalsIgnoreCase("SUA_CHAVE_AQUI");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // INTEGRAÇÃO OPENAI-COMPATIBLE (GROQ / OPENROUTER)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private String callOpenAiCompatibleText(String url, String apiKey, String model, String prompt) {
+        Map<String, Object> requestBody = new LinkedHashMap<>();
+        requestBody.put("model", model);
+        requestBody.put("temperature", 0.3);
+        requestBody.put("messages", List.of(
+                Map.of("role", "user", "content", prompt)
+        ));
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(apiKey.trim());
+
+        HttpEntity<Map<String, Object>> entity = new HttpEntity<>(requestBody, headers);
+        ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, entity, String.class);
+
+        if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+            try {
+                JsonNode root = objectMapper.readTree(response.getBody());
+                String text = root.path("choices").path(0).path("message").path("content").asText("");
+                if (text != null && !text.isBlank()) {
+                    return text;
+                }
+            } catch (Exception e) {
+                throw new RuntimeException("Erro ao ler resposta JSON da IA: " + e.getMessage(), e);
+            }
+        }
+        throw new RuntimeException("Resposta inválida da IA (" + model + "): " + response.getStatusCode());
+    }
+
+    private StudyQuizResponse callOpenAiCompatibleForQuiz(
+            String url, String apiKey, String model, String title, String topic, String content,
+            int questionCount, String difficulty, String sourceFileName, String sourceType) {
+        String prompt = buildPrompt(title, topic, content, questionCount, difficulty);
+        String aiText = callOpenAiCompatibleText(url, apiKey, model, prompt);
+        return parseQuizJsonText(aiText, title, topic, sourceFileName, sourceType, questionCount);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -399,17 +478,26 @@ public class StudyService {
             }
 
             JsonNode textNode = candidates.get(0).path("content").path("parts").get(0).path("text");
-            String jsonText = textNode.asText();
+            return parseQuizJsonText(textNode.asText(), defaultTitle, topic, sourceFileName, sourceType, targetCount);
+        } catch (Exception e) {
+            throw new RuntimeException("Erro ao fazer parse da resposta do Gemini: " + e.getMessage(), e);
+        }
+    }
 
+    private StudyQuizResponse parseQuizJsonText(
+            String jsonText, String defaultTitle, String topic, String sourceFileName, String sourceType, int targetCount) {
+        try {
             // Limpa formatação markdown se houver
-            if (jsonText.startsWith("```json")) {
-                jsonText = jsonText.substring(7);
-            }
-            if (jsonText.startsWith("```")) {
-                jsonText = jsonText.substring(3);
-            }
-            if (jsonText.endsWith("```")) {
-                jsonText = jsonText.substring(0, jsonText.length() - 3);
+            if (jsonText.contains("```json")) {
+                jsonText = jsonText.substring(jsonText.indexOf("```json") + 7);
+                if (jsonText.contains("```")) {
+                    jsonText = jsonText.substring(0, jsonText.lastIndexOf("```"));
+                }
+            } else if (jsonText.contains("```")) {
+                jsonText = jsonText.substring(jsonText.indexOf("```") + 3);
+                if (jsonText.contains("```")) {
+                    jsonText = jsonText.substring(0, jsonText.lastIndexOf("```"));
+                }
             }
             jsonText = jsonText.trim();
 
@@ -695,19 +783,36 @@ public class StudyService {
 
         List<StudyPlanDayDto> planDays = new ArrayList<>();
         try {
-            acquireGeminiToken();
-            HttpHeaders headers = new HttpHeaders();
-            headers.setContentType(MediaType.APPLICATION_JSON);
+            String aiText = null;
+            if (isValidKey(groqApiKey)) {
+                try {
+                    aiText = callOpenAiCompatibleText("https://api.groq.com/openai/v1/chat/completions", groqApiKey, groqModel, prompt);
+                } catch (Exception e) {
+                    log.warn("Falha no Groq para StudyPlan: {}", e.getMessage());
+                }
+            }
+            if (aiText == null && isValidKey(openRouterApiKey)) {
+                try {
+                    aiText = callOpenAiCompatibleText("https://openrouter.ai/api/v1/chat/completions", openRouterApiKey, openRouterModel, prompt);
+                } catch (Exception e) {
+                    log.warn("Falha no OpenRouter para StudyPlan: {}", e.getMessage());
+                }
+            }
+            if (aiText == null && isValidKey(geminiApiKey)) {
+                acquireGeminiToken();
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(MediaType.APPLICATION_JSON);
+                Map<String, Object> body = Map.of("contents", List.of(Map.of("parts", List.of(Map.of("text", prompt)))));
+                HttpEntity<Map<String, Object>> entity = new HttpEntity<>(body, headers);
+                String url = "https://generativelanguage.googleapis.com/v1beta/models/" + geminiModel + ":generateContent?key=" + geminiApiKey.trim();
+                ResponseEntity<String> response = restTemplate.postForEntity(url, entity, String.class);
+                if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+                    JsonNode root = objectMapper.readTree(response.getBody());
+                    aiText = root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText();
+                }
+            }
 
-            String requestBody = "{\"contents\":[{\"parts\":[{\"text\":\"" + prompt.replace("\"", "\\\"") + "\"}]}]}";
-            HttpEntity<String> entity = new HttpEntity<>(requestBody, headers);
-            String url = "https://generativelanguage.googleapis.com/v1beta/models/" + geminiModel + ":generateContent?key=" + geminiApiKey;
-
-            ResponseEntity<String> response = restTemplate.postForEntity(url, entity, String.class);
-            if (response.getStatusCode() == HttpStatus.OK && response.getBody() != null) {
-                JsonNode root = objectMapper.readTree(response.getBody());
-                String aiText = root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText();
-                
+            if (aiText != null && !aiText.isBlank()) {
                 // Clean markdown formatting if present
                 if (aiText.contains("```json")) {
                     aiText = aiText.substring(aiText.indexOf("```json") + 7);
@@ -716,9 +821,11 @@ public class StudyService {
                     }
                 } else if (aiText.contains("```")) {
                     aiText = aiText.substring(aiText.indexOf("```") + 3);
-                    aiText = aiText.substring(0, aiText.lastIndexOf("```"));
+                    if (aiText.contains("```")) {
+                        aiText = aiText.substring(0, aiText.lastIndexOf("```"));
+                    }
                 }
-                
+
                 JsonNode daysArray = objectMapper.readTree(aiText.trim());
                 if (daysArray.isArray()) {
                     for (JsonNode dayNode : daysArray) {
