@@ -13,6 +13,7 @@ import quizmaster.quiz.dto.TitleDTO;
 import quizmaster.quiz.dto.UserTitleDTO;
 
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 @Service
@@ -31,6 +32,9 @@ public class TitleService {
     public List<TitleDTO> getAllTitles(User user) {
         evaluateTitles(user);
         List<Title> allTitles = titleRepository.findAll();
+        Set<Long> unlockedIds = userTitleRepository.findByUser(user).stream()
+                .map(ut -> ut.getTitle().getId())
+                .collect(Collectors.toSet());
         return allTitles.stream().map(t -> {
             TitleDTO dto = new TitleDTO();
             dto.setId(t.getId());
@@ -38,7 +42,7 @@ public class TitleService {
             dto.setDescription(t.getDescription());
             dto.setConditionType(t.getConditionType());
             dto.setConditionValue(t.getConditionValue());
-            dto.setUnlocked(userTitleRepository.existsByUserAndTitle_Id(user, t.getId()));
+            dto.setUnlocked(unlockedIds.contains(t.getId()));
             return dto;
         }).collect(Collectors.toList());
     }
@@ -100,9 +104,11 @@ public class TitleService {
     @Transactional
     public void evaluateTitles(User user) {
         List<Title> allTitles = titleRepository.findAll();
+        Set<Long> unlockedIds = userTitleRepository.findByUser(user).stream()
+                .map(ut -> ut.getTitle().getId())
+                .collect(Collectors.toSet());
         for (Title title : allTitles) {
-            boolean hasTitle = userTitleRepository.existsByUserAndTitle_Id(user, title.getId());
-            if (!hasTitle) {
+            if (!unlockedIds.contains(title.getId())) {
                 boolean meetsCondition = false;
                 switch (title.getConditionType()) {
                     case WINS:

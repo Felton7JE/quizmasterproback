@@ -14,6 +14,7 @@ import quizmaster.quiz.dto.UserItemDTO;
 import quizmaster.quiz.enums.ItemType;
 
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 @Service
@@ -30,6 +31,9 @@ public class StoreService {
 
     public List<StoreItemDTO> getStoreFront(User user) {
         List<StoreItem> allItems = storeItemRepository.findAll();
+        Set<Long> ownedItemIds = userItemRepository.findByUser(user).stream()
+                .map(ui -> ui.getStoreItem().getId())
+                .collect(Collectors.toSet());
         return allItems.stream().map(item -> {
             StoreItemDTO dto = new StoreItemDTO();
             dto.setId(item.getId());
@@ -40,7 +44,7 @@ public class StoreService {
             dto.setValue(item.getValue());
             dto.setRarity(item.getRarity());
             dto.setCurrencyType(item.getCurrencyType());
-            dto.setOwned(userItemRepository.existsByUserAndStoreItem_Id(user, item.getId()));
+            dto.setOwned(ownedItemIds.contains(item.getId()));
             return dto;
         }).collect(Collectors.toList());
     }
