@@ -2,13 +2,15 @@ package quizmaster.quiz.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.multipart.MultipartFile;
 import quizmaster.quiz.dto.*;
@@ -17,22 +19,34 @@ import quizmaster.quiz.models.UserSavedQuestion;
 import java.io.InputStream;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.concurrent.*;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class StudyService {
 
+    private static final int GROQ_MAX_CONTENT_CHARS = 7500;
+    private static final int GEMINI_MAX_CONTENT_CHARS = 16000;
+    private static final int DEFAULT_AI_MAX_OUTPUT_TOKENS = 12288;
+    private static final long BATCH_TOTAL_DEADLINE_MS = 22_000L;
+    private static final long OPENROUTER_MAX_WAIT_MS = 10_000L;
+    private static final String PRIMARY_GEMINI_MODEL = "gemini-3.1-flash-lite-preview";
+    private static final String SAFE_GEMINI_FALLBACK_MODEL = "gemini-flash-latest";
+
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final RestTemplate restTemplate = new RestTemplate();
+    private final RestTemplate restTemplate;
     private final quizmaster.quiz.repository.UserRepository userRepository;
     private final quizmaster.quiz.repository.UserSeasonProgressRepository userSeasonProgressRepository;
     private final quizmaster.quiz.repository.UserSavedQuestionRepository userSavedQuestionRepository;
     private final quizmaster.quiz.repository.StudyPlanRepository studyPlanRepository;
     private final quizmaster.quiz.repository.StudyPlanDayRepository studyPlanDayRepository;
+    private final ExecutorService aiExecutor = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "study-ai-worker");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     @Value("${ai.provider:groq}")
     private String aiProvider;
@@ -52,7 +66,7 @@ public class StudyService {
     @Value("${ai.gemini.api-key:}")
     private String geminiApiKey;
 
-    @Value("${ai.gemini.model:gemini-2.5-flash}")
+    @Value("${ai.gemini.model:gemini-3.1-flash-lite-preview}")
     private String geminiModel;
 
     @Value("${ai.openai.api-key:}")
@@ -61,22 +75,73 @@ public class StudyService {
     @Value("${ai.openai.model:gpt-4o-mini}")
     private String openAiModel;
 
-    // Cache em memória para quizzes compartilhados e recentes
+    // Cache em memória para quizzes compartilhados por código
     private final Map<String, StudyQuizResponse> quizStorage = new ConcurrentHashMap<>();
-
-    // Cache de tópicos inteligente (48h)
-    private final Map<String, CachedQuizEntry> topicQuizCache = new ConcurrentHashMap<>();
 
     // Rate Limiter Token Bucket para Gemini (Máx. 14 RPM)
     private final java.util.concurrent.atomic.AtomicInteger geminiTokens = new java.util.concurrent.atomic.AtomicInteger(14);
     private volatile long lastGeminiRefillTime = System.currentTimeMillis();
 
-    private static class CachedQuizEntry {
-        final StudyQuizResponse response;
-        final long timestamp;
-        CachedQuizEntry(StudyQuizResponse response) {
-            this.response = response;
-            this.timestamp = System.currentTimeMillis();
+    @Autowired
+    public StudyService(
+            quizmaster.quiz.repository.UserRepository userRepository,
+            quizmaster.quiz.repository.UserSeasonProgressRepository userSeasonProgressRepository,
+            quizmaster.quiz.repository.UserSavedQuestionRepository userSavedQuestionRepository,
+            quizmaster.quiz.repository.StudyPlanRepository studyPlanRepository,
+            quizmaster.quiz.repository.StudyPlanDayRepository studyPlanDayRepository) {
+        this(userRepository, userSeasonProgressRepository, userSavedQuestionRepository,
+                studyPlanRepository, studyPlanDayRepository, createDefaultRestTemplate());
+    }
+
+    StudyService(
+            quizmaster.quiz.repository.UserRepository userRepository,
+            quizmaster.quiz.repository.UserSeasonProgressRepository userSeasonProgressRepository,
+            quizmaster.quiz.repository.UserSavedQuestionRepository userSavedQuestionRepository,
+            quizmaster.quiz.repository.StudyPlanRepository studyPlanRepository,
+            quizmaster.quiz.repository.StudyPlanDayRepository studyPlanDayRepository,
+            RestTemplate restTemplate) {
+        this.userRepository = userRepository;
+        this.userSeasonProgressRepository = userSeasonProgressRepository;
+        this.userSavedQuestionRepository = userSavedQuestionRepository;
+        this.studyPlanRepository = studyPlanRepository;
+        this.studyPlanDayRepository = studyPlanDayRepository;
+        this.restTemplate = restTemplate;
+    }
+
+    private static RestTemplate createDefaultRestTemplate() {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(5000);
+        factory.setReadTimeout(20000);
+        return new RestTemplate(factory);
+    }
+
+    void configureAiSettingsForTest(
+            String groqApiKey, String groqModel,
+            String geminiApiKey, String geminiModel,
+            String openRouterApiKey, String openRouterModel) {
+        this.groqApiKey = groqApiKey;
+        this.groqModel = groqModel;
+        this.geminiApiKey = geminiApiKey;
+        this.geminiModel = geminiModel;
+        this.openRouterApiKey = openRouterApiKey;
+        this.openRouterModel = openRouterModel;
+    }
+
+    private enum AiProviderType {
+        GROQ,
+        GEMINI,
+        OPENROUTER
+    }
+
+    private static class UserAiAllowance {
+        final quizmaster.quiz.models.User user;
+        final boolean isVip;
+        final boolean useAdTicket;
+
+        UserAiAllowance(quizmaster.quiz.models.User user, boolean isVip, boolean useAdTicket) {
+            this.user = user;
+            this.isVip = isVip;
+            this.useAdTicket = useAdTicket;
         }
     }
 
@@ -149,184 +214,382 @@ public class StudyService {
     }
 
     /**
-     * Gera um Quiz de Estudo completo (via LLM Gemini/OpenAI ou gerador semântico local resiliente)
+     * Gera um Quiz de Estudo completo via IA real (Groq / Gemini / OpenRouter), sem cobrança em caso de falha.
      */
     public StudyQuizResponse generateQuiz(GenerateStudyQuizRequest request) {
-        String content = request.getContent() != null ? request.getContent().trim() : "";
+        String rawContent = request.getContent() != null ? request.getContent().trim() : "";
         String topic = request.getTopic() != null && !request.getTopic().trim().isEmpty() ? request.getTopic().trim() : "Geral";
+        String content = normalizeStudyContent(rawContent, topic);
         String title = request.getTitle() != null && !request.getTitle().trim().isEmpty() ? request.getTitle().trim() : "Quiz de Estudo: " + topic;
-        int targetQuestions = request.getQuestionCount() != null && request.getQuestionCount() > 0 ? request.getQuestionCount() : 10;
-        String difficulty = request.getDifficulty() != null ? request.getDifficulty().toUpperCase() : "MEDIO";
+        int requestedQuestions = request.getQuestionCount() != null && request.getQuestionCount() > 0 ? request.getQuestionCount() : 10;
+        int targetQuestions = Math.min(30, Math.max(1, requestedQuestions));
+        String difficulty = request.getDifficulty() != null && !request.getDifficulty().trim().isEmpty()
+                ? request.getDifficulty().trim().toUpperCase()
+                : "MEDIO";
 
-        // ─────────────────────────────────────────────────────────────────────
-        // 1. VALIDAÇÃO DE USUÁRIO: LIMITES DIÁRIOS, COOLDOWN E CRISTAIS
-        // ─────────────────────────────────────────────────────────────────────
-        quizmaster.quiz.models.User user = null;
-        boolean isVip = false;
-        boolean usedAdTicket = false;
+        // 1. Apenas valida elegibilidade ANTES de chamar a IA (não deduz cristais nem cota se a IA falhar)
+        UserAiAllowance allowance = validateUserAiEligibility(request.getUserId());
 
-        if (request.getUserId() != null) {
-            user = userRepository.findById(request.getUserId()).orElse(null);
-            if (user != null) {
-                isVip = userSeasonProgressRepository.existsByUserIdAndSeason_ActiveTrueAndIsPremiumPassTrue(user.getId());
-
-                // Reset de cota diária se for um novo dia
-                java.time.LocalDate today = java.time.LocalDate.now();
-                if (user.getLastAiQuizDate() == null || !user.getLastAiQuizDate().isEqual(today)) {
-                    user.setDailyAiQuizCount(0);
-                    user.setLastAiQuizDate(today);
-                }
-
-                int currentDailyCount = user.getDailyAiQuizCount() != null ? user.getDailyAiQuizCount() : 0;
-                int maxDailyAllowed = isVip ? 10 : 5;
-
-                // Validação de Limite Diário
-                if (currentDailyCount >= maxDailyAllowed) {
-                    throw new IllegalStateException("Limite diário de " + maxDailyAllowed + " quizzes atingido" 
-                            + (isVip ? " (Plano VIP)" : "") + ". Volte amanhã para novos quizzes!");
-                }
-
-                // Validação de Cooldown (VIP: 3 min / Free: 6 min)
-                if (user.getLastAiQuizTimestamp() != null) {
-                    long secondsSinceLast = java.time.temporal.ChronoUnit.SECONDS.between(user.getLastAiQuizTimestamp(), LocalDateTime.now());
-                    long requiredCooldownSeconds = isVip ? (3 * 60) : (6 * 60);
-
-                    if (secondsSinceLast < requiredCooldownSeconds) {
-                        long remaining = requiredCooldownSeconds - secondsSinceLast;
-                        long min = remaining / 60;
-                        long sec = remaining % 60;
-                        String timeMsg = (min > 0 ? min + " min " : "") + sec + " seg";
-                        throw new IllegalStateException("Aguarde " + timeMsg + " para gerar outro quiz (" 
-                                + (isVip ? "Cooldown VIP de 3 min" : "Cooldown de 6 min") + ").");
-                    }
-                }
-
-                // Validação e Dedução de Ticket de Anúncio ou Cristais (apenas para Free)
-                if (!isVip) {
-                    int tickets = user.getFreeAiQuizTickets() != null ? user.getFreeAiQuizTickets() : 0;
-                    int aiAdUsedToday = (user.getLastAiAdQuizDate() != null && user.getLastAiAdQuizDate().isEqual(today))
-                            ? (user.getDailyAiAdQuizzesUsed() != null ? user.getDailyAiAdQuizzesUsed() : 0)
-                            : 0;
-
-                    if (tickets > 0 && aiAdUsedToday < 2) {
-                        user.setFreeAiQuizTickets(tickets - 1);
-                        user.setDailyAiAdQuizzesUsed(aiAdUsedToday + 1);
-                        user.setLastAiAdQuizDate(today);
-                        usedAdTicket = true;
-                    } else {
-                        int currentCrystals = user.getCrystals() != null ? user.getCrystals() : 0;
-                        if (currentCrystals < 5) {
-                            throw new IllegalStateException("Precisas de pelo menos 5 Cristais 🔮 (ou 2 anúncios premiados) para gerar este quiz com IA.");
-                        }
-                        user.setCrystals(currentCrystals - 5);
-                    }
-                }
-            }
-        }
-
-        // ─────────────────────────────────────────────────────────────────────
-        // 2. VERIFICAÇÃO DE CACHE DE TÓPICOS (48 HORAS)
-        // ─────────────────────────────────────────────────────────────────────
-        String cacheKey = (topic + "_" + difficulty + "_" + targetQuestions + "_" + (content.isEmpty() ? "NONE" : String.valueOf(content.hashCode()))).toLowerCase();
-        CachedQuizEntry cached = topicQuizCache.get(cacheKey);
-        long nowMs = System.currentTimeMillis();
-
-        if (cached != null && (nowMs - cached.timestamp < 48 * 3600 * 1000L)) {
-            log.info("Quiz retornado instantaneamente do Cache de Tópicos (0 RPM consumido) para: {}", topic);
-            StudyQuizResponse cachedResponse = cached.response;
-            String newQuizId = "quiz_" + System.currentTimeMillis() + "_" + (new Random().nextInt(8999) + 1000);
-            String newShareCode = "STUDY-" + (new Random().nextInt(89999) + 10000);
-
-            StudyQuizResponse cloned = StudyQuizResponse.builder()
-                    .id(newQuizId)
-                    .title(title)
-                    .description(cachedResponse.getDescription())
-                    .sourceType(cachedResponse.getSourceType())
-                    .sourceFileName(request.getSourceFileName())
-                    .createdAt(LocalDateTime.now())
-                    .questionCount(cachedResponse.getQuestionCount())
-                    .crystalsCost((isVip || usedAdTicket) ? 0 : 5)
-                    .questions(cachedResponse.getQuestions())
-                    .flashcards(cachedResponse.getFlashcards())
-                    .summaryBullets(cachedResponse.getSummaryBullets())
-                    .isShared(true)
-                    .shareCode(newShareCode)
-                    .build();
-
-            saveQuizToStorage(cloned);
-            updateUserAiUsage(user);
-            return cloned;
-        }
-
-        // ─────────────────────────────────────────────────────────────────────
-        // 3. GERAÇÃO COM IA EM CASCATA (GROQ -> OPENROUTER -> GEMINI) OU FALLBACK LOCAL
-        // ─────────────────────────────────────────────────────────────────────
-        StudyQuizResponse finalResponse = null;
-
-        // 3.1 Tentar Groq primeiro (ultra-rápido, 1000-2000 req/dia grátis)
-        if (isValidKey(groqApiKey)) {
-            try {
-                log.info("Gerando quiz via Groq ({})...", groqModel);
-                finalResponse = callOpenAiCompatibleForQuiz(
-                        "https://api.groq.com/openai/v1/chat/completions",
-                        groqApiKey, groqModel, title, topic, content,
-                        targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
-            } catch (Exception e) {
-                log.warn("Falha no Groq ({}): {}. Tentando OpenRouter...", groqModel, e.getMessage());
-            }
-        }
-
-        // 3.2 Fallback automático para OpenRouter
-        if ((finalResponse == null || finalResponse.getQuestions() == null || finalResponse.getQuestions().isEmpty())
-                && isValidKey(openRouterApiKey)) {
-            try {
-                log.info("Gerando quiz via OpenRouter ({})...", openRouterModel);
-                finalResponse = callOpenAiCompatibleForQuiz(
-                        "https://openrouter.ai/api/v1/chat/completions",
-                        openRouterApiKey, openRouterModel, title, topic, content,
-                        targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
-            } catch (Exception e) {
-                log.warn("Falha no OpenRouter ({}): {}. Tentando Gemini...", openRouterModel, e.getMessage());
-            }
-        }
-
-        // 3.3 Fallback automático para Gemini
-        if ((finalResponse == null || finalResponse.getQuestions() == null || finalResponse.getQuestions().isEmpty())
-                && isValidKey(geminiApiKey)) {
-            try {
-                acquireGeminiToken();
-                log.info("Gerando quiz via Gemini ({})...", geminiModel);
-                finalResponse = callGeminiForQuiz(geminiModel, title, topic, content, targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
-            } catch (Exception e) {
-                log.warn("Falha no Gemini ({}): {}. Ativando Motor Semântico Local...", geminiModel, e.getMessage());
-            }
-        }
-
-        if (finalResponse != null && finalResponse.getQuestions() != null && !finalResponse.getQuestions().isEmpty()) {
-            topicQuizCache.put(cacheKey, new CachedQuizEntry(finalResponse));
-        }
+        // 2. Geração real com cascata inteligente e divisão em lotes quando > 15 questões
+        StudyQuizResponse finalResponse = generateQuizWithProviders(
+                title, topic, content, targetQuestions, difficulty,
+                request.getSourceFileName(), request.getSourceType());
 
         if (finalResponse == null || finalResponse.getQuestions() == null || finalResponse.getQuestions().isEmpty()) {
-            finalResponse = generateLocalSemanticQuiz(title, topic, content, targetQuestions, difficulty, request.getSourceFileName(), request.getSourceType());
+            throw new IllegalStateException(
+                    "Não foi possível gerar o quiz com IA no momento. Tenta novamente em instantes. (Nenhum cristal foi cobrado.)");
         }
 
-        if (isVip || usedAdTicket) {
+        // 3. Só após sucesso garantido da IA aplicamos consumo de cristais/ticket, cota diária e cooldown
+        applyUserAiChargeAndUsage(allowance);
+
+        if (allowance.isVip || allowance.useAdTicket) {
             finalResponse.setCrystalsCost(0);
         }
 
         saveQuizToStorage(finalResponse);
-        updateUserAiUsage(user);
         return finalResponse;
     }
 
-    private void updateUserAiUsage(quizmaster.quiz.models.User user) {
-        if (user != null) {
-            user.setDailyAiQuizCount((user.getDailyAiQuizCount() != null ? user.getDailyAiQuizCount() : 0) + 1);
-            user.setLastAiQuizDate(java.time.LocalDate.now());
-            user.setLastAiQuizTimestamp(LocalDateTime.now());
-            userRepository.save(user);
-            log.info("Uso de IA registrado para usuário ID {}. Quizzes hoje: {}", user.getId(), user.getDailyAiQuizCount());
+    /**
+     * Evita que o texto placeholder enviado pelo app ("Estudo focado no tema: X") seja tratado como documento.
+     */
+    String normalizeStudyContent(String rawContent, String topic) {
+        if (rawContent == null || rawContent.isEmpty()) {
+            return "";
         }
+        String lower = rawContent.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("estudo focado no tema:") && rawContent.length() <= topic.length() + 40) {
+            return "";
+        }
+        return rawContent;
+    }
+
+    private UserAiAllowance validateUserAiEligibility(Long userId) {
+        if (userId == null) {
+            return new UserAiAllowance(null, false, false);
+        }
+        quizmaster.quiz.models.User user = userRepository.findById(userId).orElse(null);
+        if (user == null) {
+            return new UserAiAllowance(null, false, false);
+        }
+
+        boolean isVip = userSeasonProgressRepository.existsByUserIdAndSeason_ActiveTrueAndIsPremiumPassTrue(user.getId());
+        java.time.LocalDate today = java.time.LocalDate.now();
+        boolean isSameDay = user.getLastAiQuizDate() != null && user.getLastAiQuizDate().isEqual(today);
+        int currentDailyCount = (isSameDay && user.getDailyAiQuizCount() != null) ? user.getDailyAiQuizCount() : 0;
+        int maxDailyAllowed = isVip ? 10 : 5;
+
+        if (currentDailyCount >= maxDailyAllowed) {
+            throw new IllegalStateException("Limite diário de " + maxDailyAllowed + " quizzes atingido"
+                    + (isVip ? " (Plano VIP)" : "") + ". Volte amanhã para novos quizzes!");
+        }
+
+        if (user.getLastAiQuizTimestamp() != null) {
+            long secondsSinceLast = java.time.temporal.ChronoUnit.SECONDS.between(user.getLastAiQuizTimestamp(), LocalDateTime.now());
+            long requiredCooldownSeconds = isVip ? (3 * 60) : (6 * 60);
+            if (secondsSinceLast < requiredCooldownSeconds) {
+                long remaining = requiredCooldownSeconds - secondsSinceLast;
+                long min = remaining / 60;
+                long sec = remaining % 60;
+                String timeMsg = (min > 0 ? min + " min " : "") + sec + " seg";
+                throw new IllegalStateException("Aguarde " + timeMsg + " para gerar outro quiz ("
+                        + (isVip ? "Cooldown VIP de 3 min" : "Cooldown de 6 min") + ").");
+            }
+        }
+
+        boolean useAdTicket = false;
+        if (!isVip) {
+            int tickets = user.getFreeAiQuizTickets() != null ? user.getFreeAiQuizTickets() : 0;
+            int aiAdUsedToday = (user.getLastAiAdQuizDate() != null && user.getLastAiAdQuizDate().isEqual(today))
+                    ? (user.getDailyAiAdQuizzesUsed() != null ? user.getDailyAiAdQuizzesUsed() : 0)
+                    : 0;
+
+            if (tickets > 0 && aiAdUsedToday < 2) {
+                useAdTicket = true;
+            } else {
+                int currentCrystals = user.getCrystals() != null ? user.getCrystals() : 0;
+                if (currentCrystals < 5) {
+                    throw new IllegalStateException("Precisas de pelo menos 5 Cristais 🔮 (ou 2 anúncios premiados) para gerar este quiz com IA.");
+                }
+            }
+        }
+
+        return new UserAiAllowance(user, isVip, useAdTicket);
+    }
+
+    private void applyUserAiChargeAndUsage(UserAiAllowance allowance) {
+        quizmaster.quiz.models.User user = allowance.user;
+        if (user == null) {
+            return;
+        }
+
+        java.time.LocalDate today = java.time.LocalDate.now();
+        boolean isSameDay = user.getLastAiQuizDate() != null && user.getLastAiQuizDate().isEqual(today);
+        int currentDailyCount = (isSameDay && user.getDailyAiQuizCount() != null) ? user.getDailyAiQuizCount() : 0;
+
+        if (!allowance.isVip) {
+            if (allowance.useAdTicket) {
+                int tickets = user.getFreeAiQuizTickets() != null ? user.getFreeAiQuizTickets() : 0;
+                int aiAdUsedToday = (user.getLastAiAdQuizDate() != null && user.getLastAiAdQuizDate().isEqual(today))
+                        ? (user.getDailyAiAdQuizzesUsed() != null ? user.getDailyAiAdQuizzesUsed() : 0)
+                        : 0;
+                user.setFreeAiQuizTickets(Math.max(0, tickets - 1));
+                user.setDailyAiAdQuizzesUsed(aiAdUsedToday + 1);
+                user.setLastAiAdQuizDate(today);
+            } else {
+                int currentCrystals = user.getCrystals() != null ? user.getCrystals() : 0;
+                user.setCrystals(Math.max(0, currentCrystals - 5));
+            }
+        }
+
+        user.setDailyAiQuizCount(currentDailyCount + 1);
+        user.setLastAiQuizDate(today);
+        user.setLastAiQuizTimestamp(LocalDateTime.now());
+        userRepository.save(user);
+        log.info("Uso de IA confirmado e salvo para usuário ID {}. Quizzes hoje: {}", user.getId(), user.getDailyAiQuizCount());
+    }
+
+    private StudyQuizResponse generateQuizWithProviders(
+            String title, String topic, String content, int targetQuestions,
+            String difficulty, String sourceFileName, String sourceType) {
+        int flashcardCount = targetQuestions <= 5 ? 5 : Math.min(12, targetQuestions);
+
+        if (targetQuestions <= 15) {
+            List<AiProviderType> order = resolveProviderOrder(content, false);
+            return executeBatchWithCascade(order, title, topic, content, targetQuestions, flashcardCount,
+                    true, null, difficulty, sourceFileName, sourceType);
+        }
+
+        int firstHalf = (targetQuestions + 1) / 2;
+        int secondHalf = targetQuestions - firstHalf;
+        int firstRequestCount = Math.min(16, firstHalf + 1);
+        int secondRequestCount = Math.min(16, secondHalf + 1);
+        List<AiProviderType> primaryOrder = resolveProviderOrder(content, false);
+        List<AiProviderType> secondaryOrder = resolveProviderOrder(content, true);
+
+        CompletableFuture<StudyQuizResponse> batch1Future = CompletableFuture.supplyAsync(
+                () -> executeBatchWithCascade(primaryOrder, title, topic, content, firstRequestCount, flashcardCount,
+                        true, "Foque nos conceitos fundamentais, definições principais e primeira metade do material.",
+                        difficulty, sourceFileName, sourceType),
+                aiExecutor);
+
+        CompletableFuture<StudyQuizResponse> batch2Future = CompletableFuture.supplyAsync(
+                () -> executeBatchWithCascade(secondaryOrder, title, topic, content, secondRequestCount, 0,
+                        false, "Foque em aplicações práticas, comparações, detalhes avançados e segunda metade do material, evitando perguntas óbvias.",
+                        difficulty, sourceFileName, sourceType),
+                aiExecutor);
+
+        StudyQuizResponse batch1 = null;
+        StudyQuizResponse batch2 = null;
+        try {
+            batch1 = batch1Future.get(24, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.warn("Falha no lote 1 de geração paralela: {}", e.getMessage());
+        }
+        try {
+            batch2 = batch2Future.get(24, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.warn("Falha no lote 2 de geração paralela: {}", e.getMessage());
+        }
+
+        return mergeQuizBatches(batch1, batch2, title, topic, targetQuestions, sourceFileName, sourceType);
+    }
+
+    private List<AiProviderType> resolveProviderOrder(String content, boolean preferAlternate) {
+        boolean preferGeminiFirst = (content != null && content.length() > GROQ_MAX_CONTENT_CHARS && isValidKey(geminiApiKey));
+        if (preferAlternate && isValidKey(geminiApiKey) && isValidKey(groqApiKey)) {
+            preferGeminiFirst = !preferGeminiFirst;
+        }
+        List<AiProviderType> order = new ArrayList<>();
+        if (preferGeminiFirst) {
+            if (isValidKey(geminiApiKey)) order.add(AiProviderType.GEMINI);
+            if (isValidKey(groqApiKey)) order.add(AiProviderType.GROQ);
+        } else {
+            if (isValidKey(groqApiKey)) order.add(AiProviderType.GROQ);
+            if (isValidKey(geminiApiKey)) order.add(AiProviderType.GEMINI);
+        }
+        if (isValidKey(openRouterApiKey)) {
+            order.add(AiProviderType.OPENROUTER);
+        }
+        return order;
+    }
+
+    private StudyQuizResponse executeBatchWithCascade(
+            List<AiProviderType> order,
+            String title, String topic, String content,
+            int questionCount, int flashcardCount, boolean includeSummary, String focusNote,
+            String difficulty, String sourceFileName, String sourceType) {
+        long deadlineMs = System.currentTimeMillis() + BATCH_TOTAL_DEADLINE_MS;
+        for (AiProviderType provider : order) {
+            long remainingMs = deadlineMs - System.currentTimeMillis();
+            if (remainingMs < 1500) {
+                break;
+            }
+            long providerBudgetMs = provider == AiProviderType.OPENROUTER
+                    ? Math.min(OPENROUTER_MAX_WAIT_MS, remainingMs)
+                    : Math.min(18_000L, remainingMs);
+
+            CompletableFuture<StudyQuizResponse> attempt = null;
+            try {
+                log.info("Gerando lote ({} questões, {} flashcards) via {} (orçamento {} ms)...",
+                        questionCount, flashcardCount, provider, providerBudgetMs);
+                attempt = CompletableFuture.supplyAsync(() -> invokeSingleProvider(
+                        provider, title, topic, content, questionCount, flashcardCount,
+                        includeSummary, focusNote, difficulty, sourceFileName, sourceType), aiExecutor);
+                StudyQuizResponse response = attempt.get(providerBudgetMs, TimeUnit.MILLISECONDS);
+                if (response != null && response.getQuestions() != null && !response.getQuestions().isEmpty()) {
+                    return response;
+                }
+            } catch (TimeoutException te) {
+                if (attempt != null) {
+                    attempt.cancel(true);
+                }
+                log.warn("Timeout ({} ms) no provedor {} para lote de {} questões.", providerBudgetMs, provider, questionCount);
+            } catch (ExecutionException ee) {
+                log.warn("Falha no provedor {} para lote de {} questões: {}",
+                        provider, questionCount, ee.getCause() != null ? ee.getCause().getMessage() : ee.getMessage());
+            } catch (Exception e) {
+                log.warn("Falha no provedor {} para lote de {} questões: {}", provider, questionCount, e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    private StudyQuizResponse invokeSingleProvider(
+            AiProviderType provider,
+            String title, String topic, String content,
+            int questionCount, int flashcardCount, boolean includeSummary, String focusNote,
+            String difficulty, String sourceFileName, String sourceType) {
+        return switch (provider) {
+            case GROQ -> {
+                String excerpt = prepareContextExcerpt(content, GROQ_MAX_CONTENT_CHARS);
+                String prompt = buildPrompt(title, topic, excerpt, questionCount, flashcardCount, includeSummary, focusNote, difficulty);
+                String aiText = callOpenAiCompatibleText(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        groqApiKey, groqModel, prompt, DEFAULT_AI_MAX_OUTPUT_TOKENS, true);
+                yield parseQuizJsonText(aiText, title, topic, sourceFileName, sourceType, difficulty, questionCount);
+            }
+            case GEMINI -> {
+                String excerpt = prepareContextExcerpt(content, GEMINI_MAX_CONTENT_CHARS);
+                String prompt = buildPrompt(title, topic, excerpt, questionCount, flashcardCount, includeSummary, focusNote, difficulty);
+                yield callGeminiForQuiz(resolveGeminiModel(), prompt, title, topic, sourceFileName, sourceType, difficulty, questionCount);
+            }
+            case OPENROUTER -> {
+                String excerpt = prepareContextExcerpt(content, GROQ_MAX_CONTENT_CHARS);
+                String prompt = buildPrompt(title, topic, excerpt, questionCount, flashcardCount, includeSummary, focusNote, difficulty);
+                String aiText = callOpenAiCompatibleText(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        openRouterApiKey, openRouterModel, prompt, DEFAULT_AI_MAX_OUTPUT_TOKENS, false);
+                yield parseQuizJsonText(aiText, title, topic, sourceFileName, sourceType, difficulty, questionCount);
+            }
+        };
+    }
+
+    private StudyQuizResponse mergeQuizBatches(
+            StudyQuizResponse primary,
+            StudyQuizResponse secondary,
+            String title,
+            String topic,
+            int targetQuestions,
+            String sourceFileName,
+            String sourceType) {
+        if (primary == null && secondary == null) {
+            return null;
+        }
+        if (secondary == null) {
+            return primary;
+        }
+        if (primary == null) {
+            return secondary;
+        }
+
+        List<StudyQuestionDto> mergedQuestions = new ArrayList<>();
+        Set<String> seenQuestions = new HashSet<>();
+        addUniqueQuestions(primary.getQuestions(), mergedQuestions, seenQuestions, targetQuestions);
+        addUniqueQuestions(secondary.getQuestions(), mergedQuestions, seenQuestions, targetQuestions);
+
+        for (int i = 0; i < mergedQuestions.size(); i++) {
+            mergedQuestions.get(i).setId("sq_" + (i + 1));
+        }
+
+        List<FlashcardDto> flashcards = (primary.getFlashcards() != null && !primary.getFlashcards().isEmpty())
+                ? primary.getFlashcards()
+                : secondary.getFlashcards();
+        List<String> summaryBullets = (primary.getSummaryBullets() != null && !primary.getSummaryBullets().isEmpty())
+                ? primary.getSummaryBullets()
+                : secondary.getSummaryBullets();
+
+        return StudyQuizResponse.builder()
+                .id(primary.getId())
+                .title(primary.getTitle() != null && !primary.getTitle().isBlank() ? primary.getTitle() : title)
+                .description(primary.getDescription())
+                .sourceType(sourceType != null ? sourceType : (sourceFileName != null ? "PDF" : "TEXT"))
+                .sourceFileName(sourceFileName)
+                .createdAt(LocalDateTime.now())
+                .questionCount(mergedQuestions.size())
+                .crystalsCost(5)
+                .questions(mergedQuestions)
+                .flashcards(flashcards != null ? flashcards : new ArrayList<>())
+                .summaryBullets(summaryBullets != null ? summaryBullets : new ArrayList<>())
+                .isShared(true)
+                .shareCode(primary.getShareCode())
+                .build();
+    }
+
+    private void addUniqueQuestions(
+            List<StudyQuestionDto> source,
+            List<StudyQuestionDto> target,
+            Set<String> seen,
+            int limit) {
+        if (source == null) {
+            return;
+        }
+        for (StudyQuestionDto q : source) {
+            if (target.size() >= limit) {
+                break;
+            }
+            if (q == null || q.getQuestionText() == null) {
+                continue;
+            }
+            String normalized = q.getQuestionText().trim().toLowerCase(Locale.ROOT);
+            if (seen.add(normalized)) {
+                target.add(q);
+            }
+        }
+    }
+
+    /**
+     * Extrai trechos balanceados (início, meio e fim) quando o documento excede o orçamento de tokens do provedor.
+     */
+    String prepareContextExcerpt(String content, int maxChars) {
+        if (content == null || content.isEmpty() || content.length() <= maxChars) {
+            return content != null ? content : "";
+        }
+        int separatorOverhead = 64;
+        int usable = Math.max(300, maxChars - separatorOverhead);
+        int startLen = (int) (usable * 0.40);
+        int midLen = (int) (usable * 0.30);
+        int endLen = usable - startLen - midLen;
+
+        String startPart = content.substring(0, Math.min(startLen, content.length())).trim();
+        int midStart = Math.max(0, (content.length() / 2) - (midLen / 2));
+        int midEnd = Math.min(content.length(), midStart + midLen);
+        String midPart = content.substring(midStart, midEnd).trim();
+        String endPart = content.substring(Math.max(0, content.length() - endLen)).trim();
+
+        return startPart + "\n\n[... trecho intermediário ...]\n\n" + midPart + "\n\n[... trecho final ...]\n\n" + endPart;
+    }
+
+    String resolveGeminiModel() {
+        if (geminiModel == null || geminiModel.isBlank()) {
+            return PRIMARY_GEMINI_MODEL;
+        }
+        String trimmed = geminiModel.trim();
+        if ("gemini-2.5-flash".equalsIgnoreCase(trimmed) || "gemini-2.5-flash-lite".equalsIgnoreCase(trimmed)) {
+            return PRIMARY_GEMINI_MODEL;
+        }
+        return trimmed;
     }
 
     /**
@@ -362,9 +625,22 @@ public class StudyService {
     // ─────────────────────────────────────────────────────────────────────────
 
     private String callOpenAiCompatibleText(String url, String apiKey, String model, String prompt) {
+        return callOpenAiCompatibleText(url, apiKey, model, prompt, 4096, false);
+    }
+
+    private String callOpenAiCompatibleText(
+            String url, String apiKey, String model, String prompt, int maxTokens, boolean jsonObjectMode) {
         Map<String, Object> requestBody = new LinkedHashMap<>();
         requestBody.put("model", model);
         requestBody.put("temperature", 0.3);
+        if (url != null && url.contains("api.groq.com")) {
+            requestBody.put("max_completion_tokens", maxTokens);
+        } else {
+            requestBody.put("max_tokens", maxTokens);
+        }
+        if (jsonObjectMode && (url == null || !url.contains("openrouter.ai"))) {
+            requestBody.put("response_format", Map.of("type", "json_object"));
+        }
         requestBody.put("messages", List.of(
                 Map.of("role", "user", "content", prompt)
         ));
@@ -379,10 +655,17 @@ public class StudyService {
         if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
             try {
                 JsonNode root = objectMapper.readTree(response.getBody());
-                String text = root.path("choices").path(0).path("message").path("content").asText("");
+                JsonNode firstChoice = root.path("choices").path(0);
+                String finishReason = firstChoice.path("finish_reason").asText("");
+                String text = firstChoice.path("message").path("content").asText("");
+                if ("length".equalsIgnoreCase(finishReason)) {
+                    throw new RuntimeException("Resposta truncada por limite de tokens (finish_reason=length) em " + model);
+                }
                 if (text != null && !text.isBlank()) {
                     return text;
                 }
+            } catch (RuntimeException re) {
+                throw re;
             } catch (Exception e) {
                 throw new RuntimeException("Erro ao ler resposta JSON da IA: " + e.getMessage(), e);
             }
@@ -390,24 +673,37 @@ public class StudyService {
         throw new RuntimeException("Resposta inválida da IA (" + model + "): " + response.getStatusCode());
     }
 
-    private StudyQuizResponse callOpenAiCompatibleForQuiz(
-            String url, String apiKey, String model, String title, String topic, String content,
-            int questionCount, String difficulty, String sourceFileName, String sourceType) {
-        String prompt = buildPrompt(title, topic, content, questionCount, difficulty);
-        String aiText = callOpenAiCompatibleText(url, apiKey, model, prompt);
-        return parseQuizJsonText(aiText, title, topic, sourceFileName, sourceType, questionCount);
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // INTEGRAÇÃO COM GOOGLE GEMINI API
     // ─────────────────────────────────────────────────────────────────────────
 
     private StudyQuizResponse callGeminiForQuiz(
-            String modelToUse, String title, String topic, String content, int questionCount, String difficulty, String sourceFileName, String sourceType) {
-        
+            String modelToUse, String prompt, String title, String topic,
+            String sourceFileName, String sourceType, String difficulty, int questionCount) {
+        try {
+            return invokeGeminiModel(modelToUse, prompt, title, topic, sourceFileName, sourceType, difficulty, questionCount);
+        } catch (HttpClientErrorException.NotFound notFoundEx) {
+            if (!SAFE_GEMINI_FALLBACK_MODEL.equalsIgnoreCase(modelToUse)) {
+                log.warn("Modelo Gemini '{}' retornou 404. Tentando automaticamente '{}'...", modelToUse, SAFE_GEMINI_FALLBACK_MODEL);
+                return invokeGeminiModel(SAFE_GEMINI_FALLBACK_MODEL, prompt, title, topic, sourceFileName, sourceType, difficulty, questionCount);
+            }
+            throw notFoundEx;
+        }
+    }
+
+    private StudyQuizResponse invokeGeminiModel(
+            String modelToUse, String prompt, String title, String topic,
+            String sourceFileName, String sourceType, String difficulty, int questionCount) {
+        acquireGeminiToken();
         String url = "https://generativelanguage.googleapis.com/v1beta/models/" + modelToUse + ":generateContent?key=" + geminiApiKey.trim();
 
-        String prompt = buildPrompt(title, topic, content, questionCount, difficulty);
+        Map<String, Object> generationConfig = new LinkedHashMap<>();
+        generationConfig.put("temperature", 0.3);
+        generationConfig.put("maxOutputTokens", 8192);
+        generationConfig.put("responseMimeType", "application/json");
+        if (modelToUse.contains("flash-latest") || modelToUse.contains("2.5")) {
+            generationConfig.put("thinkingConfig", Map.of("thinkingBudget", 0));
+        }
 
         Map<String, Object> requestBody = Map.of(
                 "contents", List.of(
@@ -415,61 +711,82 @@ public class StudyService {
                                 Map.of("text", prompt)
                         ))
                 ),
-                "generationConfig", Map.of(
-                        "temperature", 0.3,
-                        "responseMimeType", "application/json"
-                )
+                "generationConfig", generationConfig
         );
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
 
         HttpEntity<Map<String, Object>> entity = new HttpEntity<>(requestBody, headers);
-
         ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, entity, String.class);
 
         if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
-            return parseGeminiResponse(response.getBody(), title, topic, sourceFileName, sourceType, questionCount);
+            return parseGeminiResponse(response.getBody(), title, topic, sourceFileName, sourceType, difficulty, questionCount);
         }
 
         throw new RuntimeException("Resposta inválida do Gemini: " + response.getStatusCode());
     }
 
-    private String buildPrompt(String title, String topic, String content, int questionCount, String difficulty) {
-        String baseContext = (content != null && !content.isEmpty())
-                ? "DOCUMENTO / TEXTO BASE PARA ESTUDO:\n\"\"\"\n" + (content.length() > 25000 ? content.substring(0, 25000) + "..." : content) + "\n\"\"\""
+    private String buildPrompt(
+            String title, String topic, String content, int questionCount, int flashcardCount,
+            boolean includeSummary, String focusNote, String difficulty) {
+        boolean hasDocument = content != null && !content.isBlank();
+        String baseContext = hasDocument
+                ? "DOCUMENTO / TEXTO BASE PARA ESTUDO (baseie-se estritamente neste conteúdo sem inventar fatos contraditórios):\n\"\"\"\n" + content + "\n\"\"\""
                 : "TÓPICO / MATÉRIA DE ESTUDO: " + topic;
 
-        int flashcardCount = Math.max(10, questionCount);
+        String focusInstruction = (focusNote != null && !focusNote.isBlank())
+                ? "FOCO ESPECÍFICO DESTE LOTE: " + focusNote + "\n"
+                : "";
 
-        return "Você é um Professor Universitário Especialista e Elaborador de Provas. "
-                + "Crie um exame de estudo rigoroso e didático com exatamente " + questionCount + " perguntas de múltipla escolha e exatamente " + flashcardCount + " flashcards didáticos e explicativos no nível " + difficulty + ".\n"
-                + "MUITO IMPORTANTE: Garanta uma alta diversidade de temas. NÃO GERE perguntas similares ou repetidas. Cada pergunta e cada flashcard deve abordar um aspecto, conceito ou parágrafo diferente do material de estudo.\n\n"
+        String summarySection = includeSummary
+                ? "  \"summaryBullets\": [\"ponto chave 1\", \"ponto chave 2\", \"ponto chave 3\", \"ponto chave 4\", \"ponto chave 5\"],\n"
+                : "  \"summaryBullets\": [],\n";
+
+        String flashcardsInstruction = flashcardCount > 0
+                ? "e exatamente " + flashcardCount + " flashcards didáticos e objetivos "
+                : "e um array \"flashcards\" vazio ([]) ";
+
+        String flashcardsSchema = flashcardCount > 0
+                ? "  \"flashcards\": [{\"front\": \"Pergunta direta ou conceito?\", \"back\": \"Explicação clara e um exemplo prático.\"}],\n"
+                : "  \"flashcards\": [],\n";
+
+        return "Você é um Professor Universitário Especialista e Tutor Pedagógico em Língua Portuguesa. "
+                + "Crie exatamente " + questionCount + " perguntas de múltipla escolha "
+                + flashcardsInstruction
+                + "no nível " + difficulty + ".\n"
+                + focusInstruction
+                + "REGRAS DE QUALIDADE PEDAGÓGICA:\n"
+                + "1. Responda SEMPRE em Português claro e rigoroso.\n"
+                + "2. Gere alta diversidade de temas, sem repetir perguntas nem usar 'Todas/Nenhuma das anteriores'.\n"
+                + "3. Cada pergunta deve ter exatamente 4 alternativas plausíveis, distintas e com tamanho equilibrado.\n"
+                + "4. Varie a posição da resposta certa equilibradamente entre os índices 0, 1, 2 e 3.\n"
+                + "5. No campo explanation, explique por que a correta está certa e por que as alternativas erradas falham.\n\n"
                 + baseContext + "\n\n"
                 + "REGRAS ESTRITAS DE FORMATAÇÃO JSON (responda APENAS com este JSON válido):\n"
                 + "{\n"
-                + "  \"title\": \"" + title + "\",\n"
-                + "  \"summaryBullets\": [\"ponto chave 1\", \"ponto chave 2\", \"ponto chave 3\", \"ponto chave 4\", \"ponto chave 5\"],\n"
-                + "  \"flashcards\": [\n"
-                + "    {\"front\": \"Pergunta ou Conceito fundamental?\", \"back\": \"Explicação detalhada, conceito principal e um exemplo prático de aplicação.\"}\n"
-                + "  ],\n"
+                + "  \"title\": \"" + title.replace("\"", "'") + "\",\n"
+                + summarySection
+                + flashcardsSchema
                 + "  \"questions\": [\n"
                 + "    {\n"
-                + "      \"questionText\": \"Enunciado claro e contextualizado da pergunta?\",\n"
-                + "      \"options\": [\"Alternativa A\", \"Alternativa B\", \"Alternativa C\", \"Alternativa D\"],\n"
-                + "      \"correctAnswer\": 0,\n"
-                + "      \"explanation\": \"Explicação pedagógica detalhada do Tutor IA: por que esta é a alternativa correta e o que torna as outras incorretas.\",\n"
-                + "      \"hint\": \"Dica mnemônica ou direcionamento de raciocínio.\",\n"
-                + "      \"topic\": \"" + topic + "\",\n"
+                + "      \"questionText\": \"Enunciado claro e contextualizado?\",\n"
+                + "      \"options\": [\"Opção 1\", \"Opção 2\", \"Opção 3\", \"Opção 4\"],\n"
+                + "      \"correctAnswer\": 2,\n"
+                + "      \"explanation\": \"Explicação pedagógica: o porquê da resposta correta e o erro das outras opções.\",\n"
+                + "      \"hint\": \"Dica socrática de raciocínio sem entregar diretamente a letra.\",\n"
+                + "      \"topic\": \"" + topic.replace("\"", "'") + "\",\n"
                 + "      \"difficulty\": \"" + difficulty + "\"\n"
                 + "    }\n"
                 + "  ]\n"
                 + "}\n"
-                + "Importante: No array 'flashcards', gere obrigatoriamente " + flashcardCount + " cartões cobrindo os conceitos essenciais do documento. O campo correctAnswer deve ser um inteiro de 0 a 3 indicando o índice exato no array de options.";
+                + "Importante: 'questions' deve ter exatamente " + questionCount + " itens válidos"
+                + (flashcardCount > 0 ? " e 'flashcards' deve ter exatamente " + flashcardCount + " cartões." : ".")
+                + " O campo correctAnswer deve ser um inteiro de 0 a 3.";
     }
 
     private StudyQuizResponse parseGeminiResponse(
-            String rawJson, String defaultTitle, String topic, String sourceFileName, String sourceType, int targetCount) {
+            String rawJson, String defaultTitle, String topic, String sourceFileName, String sourceType, String difficulty, int targetCount) {
         try {
             JsonNode rootNode = objectMapper.readTree(rawJson);
             JsonNode candidates = rootNode.path("candidates");
@@ -477,72 +794,134 @@ public class StudyService {
                 throw new RuntimeException("Nenhum candidato retornado pelo Gemini");
             }
 
+            String finishReason = candidates.get(0).path("finishReason").asText("");
+            if ("MAX_TOKENS".equalsIgnoreCase(finishReason)) {
+                throw new RuntimeException("Resposta do Gemini truncada (MAX_TOKENS)");
+            }
+
             JsonNode textNode = candidates.get(0).path("content").path("parts").get(0).path("text");
-            return parseQuizJsonText(textNode.asText(), defaultTitle, topic, sourceFileName, sourceType, targetCount);
+            return parseQuizJsonText(textNode.asText(), defaultTitle, topic, sourceFileName, sourceType, difficulty, targetCount);
+        } catch (RuntimeException re) {
+            throw re;
         } catch (Exception e) {
             throw new RuntimeException("Erro ao fazer parse da resposta do Gemini: " + e.getMessage(), e);
         }
     }
 
-    private StudyQuizResponse parseQuizJsonText(
+    StudyQuizResponse parseQuizJsonText(
             String jsonText, String defaultTitle, String topic, String sourceFileName, String sourceType, int targetCount) {
+        return parseQuizJsonText(jsonText, defaultTitle, topic, sourceFileName, sourceType, "MEDIO", targetCount);
+    }
+
+    StudyQuizResponse parseQuizJsonText(
+            String jsonText, String defaultTitle, String topic, String sourceFileName, String sourceType, String defaultDifficulty, int targetCount) {
         try {
-            // Limpa formatação markdown se houver
-            if (jsonText.contains("```json")) {
-                jsonText = jsonText.substring(jsonText.indexOf("```json") + 7);
-                if (jsonText.contains("```")) {
-                    jsonText = jsonText.substring(0, jsonText.lastIndexOf("```"));
-                }
-            } else if (jsonText.contains("```")) {
-                jsonText = jsonText.substring(jsonText.indexOf("```") + 3);
-                if (jsonText.contains("```")) {
-                    jsonText = jsonText.substring(0, jsonText.lastIndexOf("```"));
-                }
+            String cleaned = extractJsonObjectPayload(jsonText);
+            JsonNode parsedData = objectMapper.readTree(cleaned);
+
+            String title = parsedData.path("title").asText("");
+            if (title.isBlank()) {
+                title = defaultTitle;
             }
-            jsonText = jsonText.trim();
 
-            JsonNode parsedData = objectMapper.readTree(jsonText);
-
-            String title = parsedData.has("title") ? parsedData.get("title").asText() : defaultTitle;
             List<String> summaryBullets = new ArrayList<>();
-            if (parsedData.has("summaryBullets")) {
-                parsedData.get("summaryBullets").forEach(b -> summaryBullets.add(b.asText()));
+            JsonNode bulletsNode = parsedData.path("summaryBullets");
+            if (bulletsNode.isArray()) {
+                for (JsonNode b : bulletsNode) {
+                    String text = b.asText("").trim();
+                    if (!text.isBlank()) {
+                        summaryBullets.add(text);
+                    }
+                }
             }
 
             List<FlashcardDto> flashcards = new ArrayList<>();
-            if (parsedData.has("flashcards")) {
+            JsonNode flashcardsNode = parsedData.path("flashcards");
+            if (flashcardsNode.isArray()) {
                 int fId = 1;
-                for (JsonNode fNode : parsedData.get("flashcards")) {
-                    flashcards.add(FlashcardDto.builder()
-                            .id("fc_" + fId++)
-                            .front(fNode.path("front").asText())
-                            .back(fNode.path("back").asText())
-                            .topic(topic)
-                            .build());
+                for (JsonNode fNode : flashcardsNode) {
+                    String front = fNode.path("front").asText("").trim();
+                    String back = fNode.path("back").asText("").trim();
+                    if (!front.isBlank() && !back.isBlank()) {
+                        flashcards.add(FlashcardDto.builder()
+                                .id("fc_" + fId++)
+                                .front(front)
+                                .back(back)
+                                .topic(topic)
+                                .build());
+                    }
                 }
             }
 
             List<StudyQuestionDto> questions = new ArrayList<>();
-            if (parsedData.has("questions")) {
-                int qId = 1;
-                for (JsonNode qNode : parsedData.get("questions")) {
-                    List<String> options = new ArrayList<>();
-                    qNode.path("options").forEach(opt -> options.add(opt.asText()));
+            Set<String> seenQuestions = new HashSet<>();
+            JsonNode questionsNode = parsedData.path("questions");
+            Random shuffleRandom = new Random();
 
-                    int correct = qNode.path("correctAnswer").asInt(0);
-                    if (correct < 0 || correct >= options.size()) correct = 0;
+            if (questionsNode.isArray()) {
+                int qId = 1;
+                for (JsonNode qNode : questionsNode) {
+                    if (targetCount > 0 && questions.size() >= targetCount) {
+                        break;
+                    }
+                    String qText = qNode.path("questionText").asText("").trim();
+                    if (qText.isBlank()) {
+                        qText = qNode.path("question").asText("").trim();
+                    }
+                    if (qText.isBlank() || !seenQuestions.add(qText.toLowerCase(Locale.ROOT))) {
+                        continue;
+                    }
+
+                    List<String> rawOptions = new ArrayList<>();
+                    Set<String> seenOptions = new HashSet<>();
+                    JsonNode optionsNode = qNode.path("options");
+                    if (optionsNode.isArray()) {
+                        for (JsonNode opt : optionsNode) {
+                            String optText = opt.asText("").trim();
+                            if (!optText.isBlank() && seenOptions.add(optText.toLowerCase(Locale.ROOT))) {
+                                rawOptions.add(optText);
+                            }
+                        }
+                    }
+
+                    if (rawOptions.size() != 4) {
+                        continue;
+                    }
+
+                    int rawCorrect = resolveCorrectAnswerIndex(qNode, rawOptions);
+                    if (rawCorrect < 0 || rawCorrect >= rawOptions.size()) {
+                        continue;
+                    }
+
+                    String correctText = rawOptions.get(rawCorrect);
+                    List<String> shuffledOptions = new ArrayList<>(rawOptions);
+                    Collections.shuffle(shuffledOptions, shuffleRandom);
+                    int finalCorrect = shuffledOptions.indexOf(correctText);
+
+                    String explanation = qNode.path("explanation").asText("").trim();
+                    if (explanation.isBlank()) {
+                        explanation = "A alternativa correta é \"" + correctText + "\" de acordo com o conteúdo estudado.";
+                    }
+                    String hint = qNode.path("hint").asText("").trim();
+                    if (hint.isBlank()) {
+                        hint = "Analisa os conceitos principais relacionados com " + topic + ".";
+                    }
 
                     questions.add(StudyQuestionDto.builder()
                             .id("sq_" + qId++)
-                            .questionText(qNode.path("questionText").asText())
-                            .options(options)
-                            .correctAnswer(correct)
-                            .explanation(qNode.path("explanation").asText("Resposta baseada no conteúdo estudado."))
-                            .hint(qNode.path("hint").asText("Revise os conceitos fundamentais do texto."))
-                            .topic(qNode.path("topic").asText(topic))
-                            .difficulty(qNode.path("difficulty").asText("MEDIO"))
+                            .questionText(qText)
+                            .options(shuffledOptions)
+                            .correctAnswer(finalCorrect)
+                            .explanation(explanation)
+                            .hint(hint)
+                            .topic(qNode.path("topic").asText("").isBlank() ? topic : qNode.path("topic").asText())
+                            .difficulty(qNode.path("difficulty").asText("").isBlank() ? defaultDifficulty : qNode.path("difficulty").asText())
                             .build());
                 }
+            }
+
+            if (questions.isEmpty()) {
+                throw new RuntimeException("IA não retornou questões válidas após validação.");
             }
 
             String quizId = "quiz_" + System.currentTimeMillis() + "_" + (new Random().nextInt(8999) + 1000);
@@ -564,133 +943,72 @@ public class StudyService {
                     .shareCode(shareCode)
                     .build();
 
+        } catch (RuntimeException re) {
+            throw re;
         } catch (Exception e) {
-            log.error("Erro ao analisar JSON retornado pelo Gemini: {}", e.getMessage(), e);
-            throw new RuntimeException("Falha na interpretação da resposta da IA: " + e.getMessage());
+            log.error("Erro ao analisar JSON retornado pela IA: {}", e.getMessage(), e);
+            throw new RuntimeException("Falha na interpretação da resposta da IA: " + e.getMessage(), e);
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // GERADOR SEMÂNTICO LOCAL DE FALLBACK (NLP RESILIENTE)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    private StudyQuizResponse generateLocalSemanticQuiz(
-            String title, String topic, String content, int targetCount, String difficulty, String sourceFileName, String sourceType) {
-
-        List<StudyQuestionDto> questions = new ArrayList<>();
-        List<FlashcardDto> flashcards = new ArrayList<>();
-        List<String> summaryBullets = new ArrayList<>();
-
-        if (content == null || content.trim().isEmpty()) {
-            content = "O estudo estruturado de " + topic + " envolve conceitos fundamentais, teorias clássicas e aplicações práticas. "
-                    + "A compreensão dos princípios essenciais permite resolver problemas complexos e fixar o conhecimento para exames.";
+    private String extractJsonObjectPayload(String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            return "";
         }
-
-        // Separa sentenças estruturadas
-        List<String> sentences = extractKeySentences(content);
-
-        // Gera Bullet points de resumo
-        for (int i = 0; i < Math.min(4, sentences.size()); i++) {
-            summaryBullets.add(sentences.get(i));
-        }
-
-        // Gera Flashcards (até 10 cartões)
-        for (int i = 0; i < Math.min(10, sentences.size()); i++) {
-            String s = sentences.get(i);
-            String concept = extractConcept(s, topic);
-            flashcards.add(FlashcardDto.builder()
-                    .id("fc_local_" + (i + 1))
-                    .front("Qual a definição ou papel de: " + concept + "?")
-                    .back(s)
-                    .topic(topic)
-                    .build());
-        }
-
-        // Gera Perguntas
-        int count = Math.min(targetCount, sentences.size());
-        if (count == 0) count = 1;
-        Random rand = new Random();
-
-        // Embaralha as sentenças para garantir perguntas variadas
-        List<String> shuffledSentences = new ArrayList<>(sentences);
-        Collections.shuffle(shuffledSentences, rand);
-
-        for (int i = 0; i < count; i++) {
-            String primarySentence = shuffledSentences.get(i);
-            String concept = extractConcept(primarySentence, topic);
-
-            String questionText = "Em relação a " + topic + ", assinale a afirmação correta sobre " + concept + ":";
-
-            List<String> options = new ArrayList<>();
-            options.add(primarySentence); // Correta
-
-            // Cria distratores plausíveis baseados em outras sentenças
-            options.add("Diz respeito a um processo secundário sem impacto na estrutura de " + topic + ".");
-            options.add("Aplica-se unicamente em cenários isolados, contrariando o princípio fundamental da matéria.");
-            options.add("Foi substituído em teorias modernas, não possuindo validade prática para " + topic + ".");
-
-            // Embaralha opções
-            Collections.shuffle(options, rand);
-            int correctIndex = options.indexOf(primarySentence);
-
-            questions.add(StudyQuestionDto.builder()
-                    .id("sq_local_" + (i + 1))
-                    .questionText(questionText)
-                    .options(options)
-                    .correctAnswer(correctIndex)
-                    .explanation("Correta: " + primarySentence + ". Esta afirmação reflete com precisão os conceitos apresentados no material de estudo.")
-                    .hint("Lembre-se da relação direta entre " + concept + " e os fundamentos de " + topic + ".")
-                    .topic(topic)
-                    .difficulty(difficulty)
-                    .build());
-        }
-
-        String quizId = "quiz_local_" + System.currentTimeMillis();
-        String shareCode = "STUDY-" + (rand.nextInt(89999) + 10000);
-
-        return StudyQuizResponse.builder()
-                .id(quizId)
-                .title(title)
-                .description("Gerado pelo Motor Inteligente a partir de " + (sourceFileName != null ? sourceFileName : "material de estudo") + ".")
-                .sourceType(sourceType != null ? sourceType : (sourceFileName != null ? "PDF" : "TEXT"))
-                .sourceFileName(sourceFileName)
-                .createdAt(LocalDateTime.now())
-                .questionCount(questions.size())
-                .crystalsCost(5)
-                .questions(questions)
-                .flashcards(flashcards)
-                .summaryBullets(summaryBullets)
-                .isShared(true)
-                .shareCode(shareCode)
-                .build();
-    }
-
-    private List<String> extractKeySentences(String text) {
-        List<String> result = new ArrayList<>();
-        String[] parts = text.split("(?<=[.!?])\\s+");
-        for (String p : parts) {
-            String trimmed = p.trim().replaceAll("\\s+", " ");
-            if (trimmed.length() >= 30 && trimmed.length() <= 250) {
-                result.add(trimmed);
+        String text = rawText.trim();
+        if (text.contains("```json")) {
+            text = text.substring(text.indexOf("```json") + 7);
+            if (text.contains("```")) {
+                text = text.substring(0, text.lastIndexOf("```"));
+            }
+        } else if (text.contains("```")) {
+            text = text.substring(text.indexOf("```") + 3);
+            if (text.contains("```")) {
+                text = text.substring(0, text.lastIndexOf("```"));
             }
         }
-        if (result.isEmpty()) {
-            result.add(text.length() > 100 ? text.substring(0, 100) : text);
+        text = text.trim();
+        int firstBrace = text.indexOf('{');
+        int lastBrace = text.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            return text.substring(firstBrace, lastBrace + 1);
         }
-        return result;
+        return text;
     }
 
-    private String extractConcept(String sentence, String fallbackTopic) {
-        Pattern pattern = Pattern.compile("(?i)(?:o\\s+|a\\s+|os\\s+|as\\s+|um\\s+|uma\\s+)?([A-ZÀ-Úa-zà-ú0-9\\-\\s]{3,25})(?:\\s+é|\\s+são|\\s+consiste|\\s+ocorre|\\s+representa|\\s+tem|\\s+permite)");
-        Matcher matcher = pattern.matcher(sentence);
-        if (matcher.find()) {
-            return matcher.group(1).trim();
+    private int resolveCorrectAnswerIndex(JsonNode qNode, List<String> options) {
+        JsonNode ansNode = qNode.path("correctAnswer");
+        if (ansNode.isMissingNode() || ansNode.isNull()) {
+            return -1;
         }
-        String[] words = sentence.split("\\s+");
-        if (words.length >= 3) {
-            return words[0] + " " + words[1] + " " + words[2];
+        if (ansNode.isNumber()) {
+            return ansNode.asInt(-1);
         }
-        return fallbackTopic;
+        String text = ansNode.asText("").trim();
+        if (text.isEmpty()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(text);
+        } catch (NumberFormatException ignored) {
+            // tenta letra (A..D) ou correspondência com o texto da opção
+        }
+
+        String letter = text.replace(")", "").replace(".", "").trim().toUpperCase(Locale.ROOT);
+        switch (letter) {
+            case "A": return 0;
+            case "B": return 1;
+            case "C": return 2;
+            case "D": return 3;
+            default: break;
+        }
+
+        for (int i = 0; i < options.size(); i++) {
+            if (options.get(i).equalsIgnoreCase(text)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -768,96 +1086,38 @@ public class StudyService {
     }
 
     public StudyPlanDto generateStudyPlan(CreateStudyPlanRequest request) {
+        if (request == null || request.getUserId() == null) {
+            throw new IllegalArgumentException("Utilizador obrigatório para criar plano de estudo.");
+        }
+        String topic = request.getTopic() != null ? request.getTopic().trim() : "";
+        if (topic.isEmpty()) {
+            throw new IllegalArgumentException("O tópico do plano de estudo é obrigatório.");
+        }
+
         quizmaster.quiz.models.User user = userRepository.findById(request.getUserId())
-                .orElseThrow(() -> new IllegalArgumentException("User not found"));
+                .orElseThrow(() -> new IllegalArgumentException("Usuário não encontrado."));
 
         int days = request.getDurationDays() > 0 ? request.getDurationDays() : 5;
-        if (days > 30) days = 30; // max limit
+        if (days > 30) days = 30;
 
-        // Build the AI prompt
-        String prompt = "Create a detailed study plan for the topic: '" + request.getTopic() + "'. "
-                + "The plan should be exactly " + days + " days long. "
-                + "For each day, provide a title and a short description of what should be studied. "
-                + "Respond ONLY with a JSON array where each element has: "
-                + "'dayNumber' (int), 'title' (string), and 'description' (string).";
+        String objective = request.getObjective() != null ? request.getObjective().trim() : "";
+        String prompt = buildStudyPlanPrompt(topic, days, objective);
 
-        List<StudyPlanDayDto> planDays = new ArrayList<>();
-        try {
-            String aiText = null;
-            if (isValidKey(groqApiKey)) {
-                try {
-                    aiText = callOpenAiCompatibleText("https://api.groq.com/openai/v1/chat/completions", groqApiKey, groqModel, prompt);
-                } catch (Exception e) {
-                    log.warn("Falha no Groq para StudyPlan: {}", e.getMessage());
-                }
-            }
-            if (aiText == null && isValidKey(openRouterApiKey)) {
-                try {
-                    aiText = callOpenAiCompatibleText("https://openrouter.ai/api/v1/chat/completions", openRouterApiKey, openRouterModel, prompt);
-                } catch (Exception e) {
-                    log.warn("Falha no OpenRouter para StudyPlan: {}", e.getMessage());
-                }
-            }
-            if (aiText == null && isValidKey(geminiApiKey)) {
-                acquireGeminiToken();
-                HttpHeaders headers = new HttpHeaders();
-                headers.setContentType(MediaType.APPLICATION_JSON);
-                Map<String, Object> body = Map.of("contents", List.of(Map.of("parts", List.of(Map.of("text", prompt)))));
-                HttpEntity<Map<String, Object>> entity = new HttpEntity<>(body, headers);
-                String url = "https://generativelanguage.googleapis.com/v1beta/models/" + geminiModel + ":generateContent?key=" + geminiApiKey.trim();
-                ResponseEntity<String> response = restTemplate.postForEntity(url, entity, String.class);
-                if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
-                    JsonNode root = objectMapper.readTree(response.getBody());
-                    aiText = root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText();
-                }
-            }
-
-            if (aiText != null && !aiText.isBlank()) {
-                // Clean markdown formatting if present
-                if (aiText.contains("```json")) {
-                    aiText = aiText.substring(aiText.indexOf("```json") + 7);
-                    if (aiText.contains("```")) {
-                        aiText = aiText.substring(0, aiText.lastIndexOf("```"));
-                    }
-                } else if (aiText.contains("```")) {
-                    aiText = aiText.substring(aiText.indexOf("```") + 3);
-                    if (aiText.contains("```")) {
-                        aiText = aiText.substring(0, aiText.lastIndexOf("```"));
-                    }
-                }
-
-                JsonNode daysArray = objectMapper.readTree(aiText.trim());
-                if (daysArray.isArray()) {
-                    for (JsonNode dayNode : daysArray) {
-                        StudyPlanDayDto dayDto = new StudyPlanDayDto();
-                        dayDto.setDayNumber(dayNode.path("dayNumber").asInt());
-                        dayDto.setTitle(dayNode.path("title").asText());
-                        dayDto.setDescription(dayNode.path("description").asText());
-                        planDays.add(dayDto);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            log.error("Failed to generate study plan from AI, falling back to basic generation: " + e.getMessage());
-            // Fallback generation
-            for (int i = 1; i <= days; i++) {
-                StudyPlanDayDto dayDto = new StudyPlanDayDto();
-                dayDto.setDayNumber(i);
-                dayDto.setTitle("Dia " + i + " - " + request.getTopic());
-                dayDto.setDescription("Estudo e prática para o tópico " + request.getTopic() + " (Dia " + i + ")");
-                planDays.add(dayDto);
-            }
+        List<StudyPlanDayDto> planDays = executeStudyPlanWithCascade(prompt, days);
+        if (planDays.isEmpty()) {
+            throw new IllegalStateException(
+                    "Não foi possível gerar o plano de estudo com IA no momento. Tenta novamente em instantes.");
         }
 
         quizmaster.quiz.models.StudyPlan plan = quizmaster.quiz.models.StudyPlan.builder()
                 .user(user)
-                .topic(request.getTopic())
+                .topic(topic)
                 .durationDays(days)
-                .objective(request.getObjective())
+                .objective(objective)
                 .progressPercentage(0)
                 .createdAt(LocalDateTime.now())
                 .build();
-        
+
         quizmaster.quiz.models.StudyPlan savedPlan = studyPlanRepository.save(plan);
 
         for (StudyPlanDayDto dto : planDays) {
@@ -883,6 +1143,172 @@ public class StudyService {
         result.setDays(planDays);
 
         return result;
+    }
+
+    String buildStudyPlanPrompt(String topic, int days, String objective) {
+        String objectiveClause = (objective != null && !objective.isBlank())
+                ? "Objetivo principal do estudante: \"" + objective + "\".\n"
+                : "";
+        return "Você é um Mentor Pedagógico Especialista. Crie um roteiro progressivo de estudo em Língua Portuguesa para o tema: \"" + topic + "\".\n"
+                + objectiveClause
+                + "O plano deve ter exatamente " + days + " dias, evoluindo dos fundamentos até revisão e prática avançada.\n"
+                + "Responda APENAS em Português e EXCLUSIVAMENTE com um JSON válido no formato:\n"
+                + "{\n"
+                + "  \"days\": [\n"
+                + "    {\"dayNumber\": 1, \"title\": \"Título curto e prático do dia\", \"description\": \"O que estudar, conceitos-chave e exercício recomendado.\"}\n"
+                + "  ]\n"
+                + "}";
+    }
+
+    private List<StudyPlanDayDto> executeStudyPlanWithCascade(String prompt, int expectedDays) {
+        List<StudyPlanDayDto> parsed = executeJsonTaskWithCascade(
+                "StudyPlan",
+                prompt,
+                4096,
+                rawText -> parseStudyPlanDaysJson(rawText, expectedDays),
+                list -> list != null && !list.isEmpty());
+        return parsed != null ? parsed : List.of();
+    }
+
+    private <T> T executeJsonTaskWithCascade(
+            String taskLabel,
+            String prompt,
+            int maxTokens,
+            Function<String, T> parser,
+            Predicate<T> validator) {
+        List<AiProviderType> order = resolveProviderOrder("", false);
+        long deadlineMs = System.currentTimeMillis() + BATCH_TOTAL_DEADLINE_MS;
+
+        for (AiProviderType provider : order) {
+            long remainingMs = deadlineMs - System.currentTimeMillis();
+            if (remainingMs < 1500) {
+                break;
+            }
+            long budgetMs = provider == AiProviderType.OPENROUTER
+                    ? Math.min(OPENROUTER_MAX_WAIT_MS, remainingMs)
+                    : Math.min(18_000L, remainingMs);
+
+            CompletableFuture<T> attempt = null;
+            try {
+                attempt = CompletableFuture.supplyAsync(() -> {
+                    String rawText = switch (provider) {
+                        case GROQ -> callOpenAiCompatibleText(
+                                "https://api.groq.com/openai/v1/chat/completions",
+                                groqApiKey, groqModel, prompt, maxTokens, true);
+                        case GEMINI -> invokeGeminiRawText(resolveGeminiModel(), prompt);
+                        case OPENROUTER -> callOpenAiCompatibleText(
+                                "https://openrouter.ai/api/v1/chat/completions",
+                                openRouterApiKey, openRouterModel, prompt, maxTokens, false);
+                    };
+                    return parser.apply(rawText);
+                }, aiExecutor);
+                T result = attempt.get(budgetMs, TimeUnit.MILLISECONDS);
+                if (result != null && validator.test(result)) {
+                    return result;
+                }
+            } catch (TimeoutException te) {
+                if (attempt != null) {
+                    attempt.cancel(true);
+                }
+                log.warn("Timeout ao executar {} via {} ({} ms)", taskLabel, provider, budgetMs);
+            } catch (Exception e) {
+                log.warn("Falha ao executar {} via {}: {}", taskLabel, provider, e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    private String invokeGeminiRawText(String modelToUse, String prompt) {
+        try {
+            return requestGeminiText(modelToUse, prompt);
+        } catch (HttpClientErrorException.NotFound notFoundEx) {
+            if (!SAFE_GEMINI_FALLBACK_MODEL.equalsIgnoreCase(modelToUse)) {
+                return requestGeminiText(SAFE_GEMINI_FALLBACK_MODEL, prompt);
+            }
+            throw notFoundEx;
+        }
+    }
+
+    private String requestGeminiText(String modelToUse, String prompt) {
+        acquireGeminiToken();
+        String url = "https://generativelanguage.googleapis.com/v1beta/models/" + modelToUse + ":generateContent?key=" + geminiApiKey.trim();
+        Map<String, Object> generationConfig = new LinkedHashMap<>();
+        generationConfig.put("temperature", 0.3);
+        generationConfig.put("maxOutputTokens", 4096);
+        generationConfig.put("responseMimeType", "application/json");
+        if (modelToUse.contains("flash-latest") || modelToUse.contains("2.5")) {
+            generationConfig.put("thinkingConfig", Map.of("thinkingBudget", 0));
+        }
+        Map<String, Object> body = Map.of(
+                "contents", List.of(Map.of("parts", List.of(Map.of("text", prompt)))),
+                "generationConfig", generationConfig
+        );
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, new HttpEntity<>(body, headers), String.class);
+        if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+            try {
+                JsonNode root = objectMapper.readTree(response.getBody());
+                return root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText("");
+            } catch (Exception e) {
+                throw new RuntimeException("Erro ao ler resposta JSON do Gemini: " + e.getMessage(), e);
+            }
+        }
+        throw new RuntimeException("Resposta inválida do Gemini: " + response.getStatusCode());
+    }
+
+    List<StudyPlanDayDto> parseStudyPlanDaysJson(String rawText, int expectedDays) {
+        if (rawText == null || rawText.isBlank()) {
+            return List.of();
+        }
+        try {
+            String trimmed = rawText.trim();
+            if (trimmed.contains("```json")) {
+                trimmed = trimmed.substring(trimmed.indexOf("```json") + 7);
+                if (trimmed.contains("```")) {
+                    trimmed = trimmed.substring(0, trimmed.lastIndexOf("```"));
+                }
+            } else if (trimmed.contains("```")) {
+                trimmed = trimmed.substring(trimmed.indexOf("```") + 3);
+                if (trimmed.contains("```")) {
+                    trimmed = trimmed.substring(0, trimmed.lastIndexOf("```"));
+                }
+            }
+            trimmed = trimmed.trim();
+
+            JsonNode root = objectMapper.readTree(trimmed);
+            JsonNode daysNode = root.isArray() ? root : root.path("days");
+            if (!daysNode.isArray()) {
+                return List.of();
+            }
+
+            List<StudyPlanDayDto> days = new ArrayList<>();
+            int nextDay = 1;
+            for (JsonNode node : daysNode) {
+                if (days.size() >= expectedDays) {
+                    break;
+                }
+                String title = node.path("title").asText("").trim();
+                String desc = node.path("description").asText("").trim();
+                if (title.isBlank() || desc.isBlank()) {
+                    continue;
+                }
+                int dayNum = node.path("dayNumber").asInt(nextDay);
+                if (dayNum <= 0) {
+                    dayNum = nextDay;
+                }
+                StudyPlanDayDto dto = new StudyPlanDayDto();
+                dto.setDayNumber(dayNum);
+                dto.setTitle(title);
+                dto.setDescription(desc);
+                days.add(dto);
+                nextDay++;
+            }
+            return days;
+        } catch (Exception e) {
+            log.warn("Erro ao interpretar JSON do StudyPlan: {}", e.getMessage());
+            return List.of();
+        }
     }
 
     public List<StudyPlanDto> getUserStudyPlans(Long userId) {
@@ -953,5 +1379,125 @@ public class StudyService {
         dto.setDescription(day.getDescription());
         dto.setIsCompleted(day.getIsCompleted());
         return dto;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // TUTOR IA SOCRÁTICO (APRENDIZADO GUIADO ESTILO GOOGLE LEARNLM)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Responde a dúvidas do aluno em modo pedagógico guiado (Socrático, Simples, Exemplo ou Desafio).
+     */
+    public StudyTutorChatResponse askTutor(StudyTutorChatRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("Pedido ao Tutor IA inválido.");
+        }
+        String userMessage = request.getUserMessage() != null ? request.getUserMessage().trim() : "";
+        String contextText = request.getContextText() != null ? request.getContextText().trim() : "";
+        if (userMessage.isEmpty() && contextText.isEmpty()) {
+            throw new IllegalArgumentException("Escreve uma pergunta ou seleciona um conteúdo para estudar com o Tutor.");
+        }
+
+        String prompt = buildSocraticTutorPrompt(request);
+        StudyTutorChatResponse response = executeJsonTaskWithCascade(
+                "TutorChat",
+                prompt,
+                2048,
+                this::parseTutorResponse,
+                res -> res != null && res.getReply() != null && !res.getReply().isBlank());
+
+        if (response == null || response.getReply() == null || response.getReply().isBlank()) {
+            throw new IllegalStateException("O Tutor IA está temporariamente indisponível. Tenta novamente em instantes.");
+        }
+        return response;
+    }
+
+    String buildSocraticTutorPrompt(StudyTutorChatRequest request) {
+        String topic = request.getTopic() != null && !request.getTopic().isBlank() ? request.getTopic().trim() : "Estudo Geral";
+        String mode = request.getMode() != null ? request.getMode().trim().toUpperCase(Locale.ROOT) : "SOCRATIC";
+        String contextExcerpt = prepareContextExcerpt(request.getContextText(), 4000);
+        String userMessage = request.getUserMessage() != null && !request.getUserMessage().isBlank()
+                ? request.getUserMessage().trim()
+                : "Explica este conceito passo a passo e ajuda-me a compreender.";
+
+        String modeDirective = switch (mode) {
+            case "EXPLAIN_SIMPLE" -> "MODO SIMPLES: Explica como se fosse para um iniciante, usando linguagem direta, frases curtas e 1 analogia do dia a dia.";
+            case "EXAMPLE" -> "MODO EXEMPLOS: Mostra 1 ou 2 exemplos práticos concretos aplicados à realidade, conectando-os ao conceito estudado.";
+            case "QUIZ_ME" -> "MODO DESAFIO GUIADO: Propõe 1 mini-pergunta ou raciocínio prático sobre este tema para o aluno responder, dando apenas uma pista inicial sem entregar a solução.";
+            default -> "MODO APRENDIZADO GUIADO (SOCRÁTICO): Atua como o Tutor LearnLM. Não despejes apenas definições longas: valida o raciocínio do aluno, esclarece o ponto principal com clareza em blocos curtos e termina com 1 pergunta-guia convidativa para consolidar o entendimento.";
+        };
+
+        StringBuilder historyBuilder = new StringBuilder();
+        List<Map<String, String>> history = request.getHistory();
+        if (history != null && !history.isEmpty()) {
+            int start = Math.max(0, history.size() - 6);
+            historyBuilder.append("HISTÓRICO RECENTE DA CONVERSA:\n");
+            for (int i = start; i < history.size(); i++) {
+                Map<String, String> msg = history.get(i);
+                if (msg == null) continue;
+                String role = "assistant".equalsIgnoreCase(msg.get("role")) ? "Tutor" : "Aluno";
+                String content = msg.get("content") != null ? msg.get("content").trim() : "";
+                if (!content.isEmpty()) {
+                    historyBuilder.append(role).append(": ").append(content).append("\n");
+                }
+            }
+            historyBuilder.append("\n");
+        }
+
+        String contextSection = !contextExcerpt.isBlank()
+                ? "MATERIAL / QUESTÃO DE REFERÊNCIA:\n\"\"\"\n" + contextExcerpt + "\n\"\"\"\n\n"
+                : "";
+
+        return "Você é um Tutor Pedagógico Paciente em Língua Portuguesa (inspirado em Aprendizado Guiado / LearnLM).\n"
+                + "TÓPICO: " + topic + "\n"
+                + modeDirective + "\n\n"
+                + contextSection
+                + historyBuilder
+                + "MENSAGEM ATUAL DO ALUNO: \"" + userMessage + "\"\n\n"
+                + "Responda SEMPRE em Português com um JSON válido no formato exato:\n"
+                + "{\n"
+                + "  \"reply\": \"Resposta didática, clara e concisa (máx. ~160 palavras) guiando o raciocínio do aluno.\",\n"
+                + "  \"followUpPrompts\": [\"Sugestão rápida 1 (ex: Dá um exemplo prático)\", \"Sugestão rápida 2 (ex: Explica mais simples)\", \"Sugestão rápida 3 (ex: Testa-me sobre isto)\"]\n"
+                + "}";
+    }
+
+    StudyTutorChatResponse parseTutorResponse(String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            return null;
+        }
+        List<String> defaultFollowUps = List.of(
+                "Explica de forma mais simples",
+                "Dá um exemplo prático",
+                "Faz-me uma pergunta-teste");
+        try {
+            String cleaned = extractJsonObjectPayload(rawText);
+            JsonNode root = objectMapper.readTree(cleaned);
+            String reply = root.path("reply").asText("").trim();
+            if (reply.isBlank()) {
+                return null;
+            }
+            List<String> followUps = new ArrayList<>();
+            JsonNode promptsNode = root.path("followUpPrompts");
+            if (promptsNode.isArray()) {
+                for (JsonNode p : promptsNode) {
+                    String s = p.asText("").trim();
+                    if (!s.isBlank() && followUps.size() < 3) {
+                        followUps.add(s);
+                    }
+                }
+            }
+            if (followUps.isEmpty()) {
+                followUps = new ArrayList<>(defaultFollowUps);
+            }
+            return StudyTutorChatResponse.builder()
+                    .reply(reply)
+                    .followUpPrompts(followUps)
+                    .build();
+        } catch (Exception e) {
+            return StudyTutorChatResponse.builder()
+                    .reply(rawText.trim())
+                    .followUpPrompts(new ArrayList<>(defaultFollowUps))
+                    .build();
+        }
     }
 }

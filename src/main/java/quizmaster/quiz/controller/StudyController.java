@@ -11,6 +11,8 @@ import quizmaster.quiz.dto.GenerateStudyQuizRequest;
 import quizmaster.quiz.dto.StudyQuizResponse;
 import quizmaster.quiz.dto.SavedQuestionRequest;
 import quizmaster.quiz.dto.SavedQuestionResponse;
+import quizmaster.quiz.dto.StudyTutorChatRequest;
+import quizmaster.quiz.dto.StudyTutorChatResponse;
 import quizmaster.quiz.service.StudyService;
 import quizmaster.quiz.service.UserService;
 import java.util.List;
@@ -238,6 +240,8 @@ public class StudyController {
         try {
             quizmaster.quiz.dto.StudyPlanDto plan = studyService.generateStudyPlan(request);
             return ResponseEntity.status(HttpStatus.CREATED).body(plan);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (Exception e) {
             log.error("Erro ao gerar plano de estudo: {}", e.getMessage(), e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
@@ -282,6 +286,23 @@ public class StudyController {
             log.error("Erro ao marcar dia como concluído: {}", e.getMessage(), e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("error", "Erro ao atualizar progresso do plano."));
+        }
+    }
+
+    /**
+     * Tutor IA Socrático / Aprendizado Guiado contextualizado
+     */
+    @PostMapping("/tutor/chat")
+    public ResponseEntity<?> chatWithTutor(@RequestBody StudyTutorChatRequest request) {
+        try {
+            StudyTutorChatResponse response = studyService.askTutor(request);
+            return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            log.error("Erro no chat do Tutor IA: {}", e.getMessage(), e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", "Erro ao comunicar com o Tutor IA."));
         }
     }
 }
